@@ -15,19 +15,17 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { api } from '../lib/api';
 import { useIsDarkTheme } from '../lib/useIsDarkTheme';
 import { usePrivacy } from '../lib/PrivacyContext';
+import { useTelemetryStore } from '../lib/TelemetryContext';
+import { lerpNumberArray, lerpScalar } from '../lib/telemetryMath';
 import { buildAviationRadarTargets, computePhosphorAlpha } from '../lib/radarMath';
 import type {
-  AdbOverview,
   AgentConfig,
   AiUsageTelemetry,
   AppPermission,
   AuditEntry,
   ExecutionMode,
-  NetworkRadarOverview,
-  ResourceSnapshot,
   SavedScript,
   SystemInfo,
   SystemMetrics,
@@ -68,7 +66,7 @@ interface TacticalMeshHudViewProps {
 }
 
 export function TacticalMeshHudView({
-  token,
+  token: _token,
   systemInfo,
   systemMetrics,
   executionMode,
@@ -85,6 +83,13 @@ export function TacticalMeshHudView({
 }: TacticalMeshHudViewProps) {
   const isDark = useIsDarkTheme();
   const { privateMode, mIp, mHost, mPath, mSsid, mSerial, mText } = usePrivacy();
+  const {
+    resourceHistory,
+    latestResource: resourceSnap,
+    networkRadar: radarOverview,
+    adbOverview,
+  } = useTelemetryStore();
+
   const gravityCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const polyCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const radarCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -103,11 +108,16 @@ export function TacticalMeshHudView({
   const [tapeFilter, setTapeFilter] = useState<'ALL' | 'SHELL' | 'AI' | 'SEC'>('ALL');
   const [hoveredSector, setHoveredSector] = useState<number | null>(null);
   const [showClipModal, setShowClipModal] = useState(false);
-  const [radarOverview, setRadarOverview] = useState<NetworkRadarOverview | null>(null);
-  const [adbOverview, setAdbOverview] = useState<AdbOverview | null>(null);
-  const [resourceSnap, setResourceSnap] = useState<ResourceSnapshot | null>(null);
-  const [ramHistory, setRamHistory] = useState<number[]>([]);
-  const [cpuHistory, setCpuHistory] = useState<number[]>([]);
+
+  // Instant pre-warmed 24-point sparkline series from the global 45-sample ring buffer
+  const ramHistory = useMemo(
+    () => resourceHistory.slice(-24).map((s) => s.memory.usedPct),
+    [resourceHistory]
+  );
+  const cpuHistory = useMemo(
+    () => resourceHistory.slice(-24).map((s) => s.cpu.totalPct),
+    [resourceHistory]
+  );
 
   useEffect(() => {
     try {
@@ -129,57 +139,6 @@ export function TacticalMeshHudView({
     else if (fovPreset === 'DEEP') setPitchTilt(0.74);
     else setPitchTilt(0.42);
   }, [fovPreset]);
-
-  // Fetch genuine host Network Radar & ADB telemetry
-  useEffect(() => {
-    let active = true;
-    const loadTelemetry = async () => {
-      try {
-        const [radarRes, adbRes] = await Promise.all([
-          api.getNetworkRadarOverview(token),
-          api.getAdbOverview(token),
-        ]);
-        if (!active) return;
-        setRadarOverview(radarRes);
-        setAdbOverview(adbRes);
-      } catch {
-        // Leave null/empty if unreachable
-      }
-    };
-    loadTelemetry();
-    const interval = window.setInterval(() => {
-      if (!document.hidden) loadTelemetry();
-    }, 15_000);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-    };
-  }, [token]);
-
-  // Poll genuine host CPU cores, RAM, GPU, Network, Disk, and Top Processes every 3s
-  useEffect(() => {
-    let active = true;
-    const loadResources = async () => {
-      try {
-        const snap = await api.getSystemResources(token);
-        if (!active) return;
-        setResourceSnap(snap);
-        setRamHistory((prev) => [...prev.slice(-23), snap.memory.usedPct]);
-        setCpuHistory((prev) => [...prev.slice(-23), snap.cpu.totalPct]);
-      } catch {
-        // Ignore transient poll errors
-      }
-    };
-    loadResources();
-    if (paused) return () => { active = false; };
-    const interval = window.setInterval(() => {
-      if (!document.hidden) loadResources();
-    }, 3000);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-    };
-  }, [token, paused]);
 
   const ramUsedPct = Math.round(
     resourceSnap?.memory.usedPct ?? systemMetrics?.usedMemoryPct ?? 0
@@ -244,7 +203,7 @@ export function TacticalMeshHudView({
     return items;
   }, [radarOverview?.wifiNetworks, radarOverview?.lanDevices, adbOverview?.devices, privateMode]);
 
-  // Ref holding live telemetry so canvases stay buttery-smooth and NEVER tear down on polls
+  // Ref holding live telemetry so canvases stay buttery-smooth and NEVER tear down on SSE ticks
   const liveHudRef = useRef({
     isDark,
     paused,
@@ -284,7 +243,7 @@ export function TacticalMeshHudView({
     privateMode,
   };
 
-  // 1. Main 3D Gravity-Well / Singularity Funnel Canvas — 100% Real Processes, CPU Cores & Telemetry
+  // 1. Main 3D Gravity-Well / Singularity Funnel Canvas — 60fps Lerp Interpolated + Off-Screen Gated
   useEffect(() => {
     if (compactMode) return;
     const canvas = gravityCanvasRef.current;
@@ -294,7 +253,12 @@ export function TacticalMeshHudView({
 
     let animId = 0;
     let time = 0;
-    let lastFrameTs = 0;
+    let isCanvasVisible = true;
+    let smoothCpuPct = liveHudRef.current.cpuLoadPct;
+    let smoothRamPct = liveHudRef.current.ramUsedPct;
+    let smoothCorePcts: number[] = (liveHudRef.current.resourceSnap?.cpu.cores ?? []).map(
+      (c) => c.usagePct
+    );
     let viewW = 640;
     let viewH = 400;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -315,18 +279,34 @@ export function TacticalMeshHudView({
     syncCanvasSize();
     const ro = new ResizeObserver(() => {
       syncCanvasSize();
-      draw(performance.now(), false);
+      draw(false);
     });
     ro.observe(canvas);
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        isCanvasVisible = entry.isIntersecting;
+      },
+      { threshold: 0.05 }
+    );
+    io.observe(canvas);
 
     const ringRadii = [
       24, 38, 54, 74, 96, 120, 146, 174, 204, 236, 268, 300, 332, 360,
     ];
 
-    const draw = (now: number, advance: boolean) => {
+    const draw = (advance: boolean) => {
       const st = liveHudRef.current;
       const w = viewW;
       const h = viewH;
+
+      // 60fps smooth interpolation toward latest 1Hz SSE targets
+      smoothCpuPct = lerpScalar(smoothCpuPct, st.cpuLoadPct, 0.14);
+      smoothRamPct = lerpScalar(smoothRamPct, st.ramUsedPct, 0.14);
+      const targetCorePcts = (st.resourceSnap?.cpu.cores ?? []).map((c) => c.usagePct);
+      smoothCorePcts = lerpNumberArray(smoothCorePcts, targetCorePcts, 0.16);
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -339,8 +319,8 @@ export function TacticalMeshHudView({
       const cy = h * 0.44;
       const scale = Math.min(w / 820, h / 430);
 
-      // Radial core glow intensity responds directly to real CPU + RAM load
-      const loadIntensity = Math.min(1, (st.cpuLoadPct * 0.55 + st.ramUsedPct * 0.45) / 100);
+      // Radial core glow intensity responds smoothly to interpolated CPU + RAM load
+      const loadIntensity = Math.min(1, (smoothCpuPct * 0.55 + smoothRamPct * 0.45) / 100);
       const grad = ctx.createRadialGradient(cx, cy + 42 * scale, 8, cx, cy, 340 * scale);
       if (st.isDark) {
         grad.addColorStop(0, `rgba(255, 138, 0, ${(0.12 + loadIntensity * 0.14).toFixed(3)})`);
@@ -354,15 +334,15 @@ export function TacticalMeshHudView({
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, w, h);
 
-      if (advance && !st.paused && !document.hidden) {
-        // Real host CPU load scales orbital velocity smoothly
-        time += 0.005 + (st.cpuLoadPct / 100) * 0.014;
+      if (advance && !st.paused && !document.hidden && isCanvasVisible) {
+        // Real host CPU load scales orbital velocity smoothly at 60fps
+        time += 0.0028 + (smoothCpuPct / 100) * 0.008;
       }
       const rot = time + st.rotationOffset;
       const tilt = st.pitchTilt;
 
-      // Gravity well depth dynamically responds to real RAM utilization
-      const wellDepth = 112 + (st.ramUsedPct / 100) * 48;
+      // Gravity well depth dynamically responds to interpolated RAM utilization
+      const wellDepth = 112 + (smoothRamPct / 100) * 48;
       const computeWellY = (r: number) => {
         const normR = r / 350;
         return wellDepth / (normR * 3.6 + 0.72) - 24;
@@ -389,7 +369,7 @@ export function TacticalMeshHudView({
       };
 
       // Draw concentric gravity-well rings (inner active rings illuminate based on RAM%)
-      const activeRingCutoff = Math.max(2, Math.round((st.ramUsedPct / 100) * ringRadii.length));
+      const activeRingCutoff = Math.max(2, Math.round((smoothRamPct / 100) * ringRadii.length));
       ringRadii.forEach((r, rIdx) => {
         ctx.beginPath();
         const segments = 64;
@@ -416,13 +396,17 @@ export function TacticalMeshHudView({
         ctx.stroke();
       });
 
-      // Draw radial meridian ribs mapped to REAL logical CPU cores (brightness reflects core.usagePct)
+      // Draw radial meridian ribs mapped to REAL logical CPU cores (60fps interpolated brightness)
       const cores = st.resourceSnap?.cpu.cores ?? [];
       const numMeridians = Math.max(8, Math.min(24, cores.length > 0 ? cores.length * 2 : 16));
       for (let m = 0; m < numMeridians; m++) {
         const theta = (m / numMeridians) * Math.PI * 2;
-        const coreObj = cores.length > 0 ? cores[m % cores.length] : null;
-        const coreLoad = coreObj ? coreObj.usagePct / 100 : st.cpuLoadPct / 100;
+        const coreIdx = cores.length > 0 ? m % cores.length : -1;
+        const interpCorePct =
+          coreIdx >= 0 && smoothCorePcts[coreIdx] !== undefined
+            ? smoothCorePcts[coreIdx]
+            : smoothCpuPct;
+        const coreLoad = interpCorePct / 100;
         ctx.beginPath();
         for (let rIdx = 0; rIdx < ringRadii.length; rIdx++) {
           const pt = project3D(ringRadii[rIdx], theta);
@@ -437,8 +421,8 @@ export function TacticalMeshHudView({
         ctx.stroke();
 
         // Real CPU core load pulse traveling inward along the meridian
-        if (coreObj && coreObj.usagePct >= 1) {
-          const pulseNorm = (1 - ((time * (0.4 + coreLoad * 1.4) + m * 0.17) % 1));
+        if (interpCorePct >= 1) {
+          const pulseNorm = 1 - ((time * (0.4 + coreLoad * 1.4) + m * 0.17) % 1);
           const pulseR = 28 + pulseNorm * 310;
           const pt = project3D(pulseR, theta);
           ctx.fillStyle = st.isDark ? '#FFD166' : '#0284C7';
@@ -615,38 +599,22 @@ export function TacticalMeshHudView({
       ctx.restore();
     };
 
-    const tick = (now: number) => {
-      if (liveHudRef.current.paused) {
-        draw(now, false);
+    const tick = () => {
+      if (liveHudRef.current.paused || document.hidden || !isCanvasVisible) {
+        animId = window.requestAnimationFrame(tick);
         return;
       }
-      if (!lastFrameTs || now - lastFrameTs >= 33) {
-        draw(now, true);
-        lastFrameTs = now;
-      }
+      draw(true);
       animId = window.requestAnimationFrame(tick);
     };
 
-    const handleVisibility = () => {
-      if (!document.hidden && !liveHudRef.current.paused) {
-        lastFrameTs = 0;
-        window.cancelAnimationFrame(animId);
-        animId = window.requestAnimationFrame(tick);
-      } else if (document.hidden) {
-        window.cancelAnimationFrame(animId);
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-
-    draw(performance.now(), false);
-    if (!paused && !document.hidden) {
-      animId = window.requestAnimationFrame(tick);
-    }
+    draw(false);
+    animId = window.requestAnimationFrame(tick);
 
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
       window.cancelAnimationFrame(animId);
       ro.disconnect();
+      io.disconnect();
     };
   }, [paused, compactMode, isDark, pitchTilt, rotationOffset]);
 
@@ -991,7 +959,7 @@ export function TacticalMeshHudView({
         <div className="flex flex-wrap items-center gap-3">
           <span className="inline-flex items-center gap-1.5 font-bold text-[#0284C7] dark:text-[#FF8A00] tracking-wider uppercase">
             <span className="w-2 h-2 bg-[#0284C7] dark:bg-[#FF8A00] inline-block" />
-            <span>FELDMAN MESH // 3D SINGULARITY HUD</span>
+            <span>MONEY 3D COMMAND DECK // LIVE SINGULARITY HUD</span>
           </span>
           <span className="text-[#475569] dark:text-[#9E8264]">ANGLE: {(pitchTilt * 68).toFixed(1)}°</span>
           <span className="text-[#475569] dark:text-[#9E8264]">SECTOR: {activeWs?.name.toUpperCase() || 'PRIMARY'}</span>
@@ -1092,13 +1060,13 @@ export function TacticalMeshHudView({
               },
               {
                 nav: 'network-radar' as TacticalNavTarget,
-                title: '10 · WI-FI RADAR',
+                title: '13 · WI-FI RADAR',
                 metric: `${radarOverview?.wifiNetworks.length ?? 0} APs · ${radarOverview?.lanDevices.length ?? 0} LAN`,
                 detail: `${radarOverview?.activeConnections.length ?? 0} open sockets`,
               },
               {
                 nav: 'adb' as TacticalNavTarget,
-                title: '09 · ANDROID ADB',
+                title: '14 · ANDROID ADB',
                 metric: `${adbOverview?.devices.length ?? 0} DEVICES`,
                 detail: adbOverview?.adbInstalled ? 'ADB bridge ready' : 'ADB not detected',
               },
@@ -1110,13 +1078,13 @@ export function TacticalMeshHudView({
               },
               {
                 nav: 'security' as TacticalNavTarget,
-                title: '11 · ZERO-TRUST',
+                title: '15 · ZERO-TRUST',
                 metric: `IDX ${integrityPct}%`,
                 detail: 'DLP, FIM & Session Policy',
               },
               {
                 nav: 'policies' as TacticalNavTarget,
-                title: '12 · AUDIT LEDGER',
+                title: '15 · AUDIT LEDGER',
                 metric: `${scopedAppsCount}/${apps.length} APPS`,
                 detail: 'Policies & Monthly Archives',
               },
@@ -1237,7 +1205,7 @@ export function TacticalMeshHudView({
               onClick={() => onNavigate('network-radar')}
               className="text-[10px] text-[#0284C7] dark:text-[#FF8A00] font-semibold hover:underline shrink-0"
             >
-              RADAR [10] →
+              RADAR [13] →
             </button>
           </div>
           <div className="flex items-center gap-2.5">
@@ -1330,8 +1298,8 @@ export function TacticalMeshHudView({
               { label: '01. WORKBENCH TTY', meta: 'PWSH 7 / WSL', nav: 'workbench' as const },
               { label: '02. MULTI-WORKSPACE', meta: `${workspaces.length} VAULTS`, nav: 'workspace' as const },
               { label: '08. HYPER-V & VMs', meta: 'VMMS AUTO', nav: 'virt' as const },
-              { label: '09. ANDROID ADB AI', meta: 'USB / WIFI', nav: 'adb' as const },
-              { label: '11. ZERO-TRUST DLP', meta: 'SHA-256 FIM', nav: 'security' as const },
+              { label: '14. ANDROID ADB AI', meta: 'USB / WIFI', nav: 'adb' as const },
+              { label: '15. ZERO-TRUST DLP', meta: 'SHA-256 FIM', nav: 'security' as const },
             ].map((row) => (
               <button
                 key={row.nav}
@@ -1359,7 +1327,7 @@ export function TacticalMeshHudView({
           <div className="space-y-2">
             <div className="flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#2C1F12] pb-1.5">
               <span className="text-[10px] font-bold uppercase tracking-wider text-[#0284C7] dark:text-[#FF8A00]">
-                ◆ FELDMAN TAPE // EVENT &amp; SHELL STREAM
+                ◆ MONEY COMMAND TAPE // EVENT &amp; SHELL STREAM
               </span>
               <div className="flex items-center gap-1">
                 {(['ALL', 'SHELL', 'AI', 'SEC'] as const).map((tab) => (
@@ -1416,10 +1384,10 @@ export function TacticalMeshHudView({
             <span>SHA-256 HASH-CHAINED LEDGER</span>
             <button
               type="button"
-              onClick={() => onNavigate('policies')}
+              onClick={() => onNavigate('security')}
               className="text-[#0284C7] dark:text-[#FF8A00] font-semibold hover:underline uppercase"
             >
-              OPEN AUDIT LEDGER [12] →
+              OPEN AUDIT LEDGER [15] →
             </button>
           </div>
         </section>
@@ -1530,7 +1498,7 @@ export function TacticalMeshHudView({
               onClick={() => onNavigate('security')}
               className="text-[#0284C7] dark:text-[#FF8A00] font-semibold hover:underline uppercase"
             >
-              CONFIG DLP &amp; 2FA [11] →
+              CONFIG DLP &amp; 2FA [15] →
             </button>
           </div>
         </section>
@@ -1694,7 +1662,7 @@ export function TacticalMeshHudView({
               onClick={() => onNavigate('adb')}
               className="px-2 py-1 text-[10px] uppercase border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A] hover:border-[#0284C7] dark:border-[#2C1F12] dark:bg-transparent dark:text-[#F5E7D6] dark:hover:border-[#FF8A00] text-center font-semibold"
             >
-              ANDROID ADB [9]
+              ANDROID ADB [14]
             </button>
           </div>
         </section>
@@ -1776,13 +1744,13 @@ export function TacticalMeshHudView({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Feldman Mesh Reference Clip"
+          aria-label="Money 3D Command Deck Reference Clip"
           className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-black/80 flex items-center justify-center p-4"
         >
           <div className="hud-reticle bg-white dark:bg-[#0B0A09] border border-[#0284C7] dark:border-[#FF8A00] max-w-2xl w-full p-4 space-y-3 shadow-xl">
             <div className="flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#2C1F12] pb-2">
               <span className="text-xs font-bold uppercase tracking-wider text-[#0284C7] dark:text-[#FF8A00]">
-                ◆ FELDMAN MESH // REFERENCE HUD TELEMETRY CLIP
+                ◆ MONEY 3D COMMAND DECK // REFERENCE HUD TELEMETRY CLIP
               </span>
               <button
                 type="button"

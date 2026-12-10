@@ -22,6 +22,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useToast } from '../lib/ToastContext';
+import { useTelemetryStore } from '../lib/TelemetryContext';
 import type {
   DockerContainerStat,
   DockerOverview,
@@ -40,14 +41,23 @@ type OpsTab = 'services' | 'git' | 'docker';
 export function SystemOpsView({ token, onRefreshAudit }: SystemOpsViewProps) {
   const { mIp } = usePrivacy();
   const { pushToast } = useToast();
+  const telemetry = useTelemetryStore();
   const [activeTab, setActiveTab] = useState<OpsTab>('services');
   const [autoRefreshSec, setAutoRefreshSec] = useState<0 | 5 | 15>(0);
 
-  // Services & Ports state
-  const [services, setServices] = useState<ServiceEntry[]>([]);
-  const [servicesNote, setServicesNote] = useState<string | null>(null);
-  const [canControlServices, setCanControlServices] = useState(false);
-  const [ports, setPorts] = useState<ListeningPortEntry[]>([]);
+  // Services & Ports state — pre-hydrated from background telemetry store
+  const [services, setServices] = useState<ServiceEntry[]>(
+    () => telemetry.servicesOverview?.services ?? []
+  );
+  const [servicesNote, setServicesNote] = useState<string | null>(
+    () => telemetry.servicesOverview?.note ?? null
+  );
+  const [canControlServices, setCanControlServices] = useState<boolean>(
+    () => telemetry.servicesOverview?.canControl ?? false
+  );
+  const [ports, setPorts] = useState<ListeningPortEntry[]>(
+    () => telemetry.listeningPorts?.ports ?? []
+  );
   const [serviceFilter, setServiceFilter] = useState('');
   const [loadingServices, setLoadingServices] = useState(false);
   const [pendingServiceConfirm, setPendingServiceConfirm] = useState<{
@@ -70,9 +80,15 @@ export function SystemOpsView({ token, onRefreshAudit }: SystemOpsViewProps) {
   const [aiReviewMeta, setAiReviewMeta] = useState<string | null>(null);
   const [loadingAiGit, setLoadingAiGit] = useState(false);
 
-  // Docker state
-  const [docker, setDocker] = useState<DockerOverview | null>(null);
-  const [dockerStats, setDockerStats] = useState<Record<string, DockerContainerStat>>({});
+  // Docker state — pre-hydrated from background telemetry store
+  const [docker, setDocker] = useState<DockerOverview | null>(() => telemetry.dockerOverview);
+  const [dockerStats, setDockerStats] = useState<Record<string, DockerContainerStat>>(() => {
+    const map: Record<string, DockerContainerStat> = {};
+    for (const s of telemetry.dockerStats) {
+      map[s.name] = s;
+    }
+    return map;
+  });
   const [loadingDocker, setLoadingDocker] = useState(false);
   const [selectedLogContainer, setSelectedLogContainer] = useState<string | null>(null);
   const [containerLogs, setContainerLogs] = useState('');
@@ -87,6 +103,37 @@ export function SystemOpsView({ token, onRefreshAudit }: SystemOpsViewProps) {
   const [composeOutput, setComposeOutput] = useState<string | null>(null);
 
   const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  // Keep synced with live SSE daemon broadcasts
+  useEffect(() => {
+    if (telemetry.servicesOverview) {
+      setServices(telemetry.servicesOverview.services);
+      setCanControlServices(telemetry.servicesOverview.canControl);
+      setServicesNote(telemetry.servicesOverview.note ?? null);
+    }
+  }, [telemetry.servicesOverview]);
+
+  useEffect(() => {
+    if (telemetry.listeningPorts) {
+      setPorts(telemetry.listeningPorts.ports);
+    }
+  }, [telemetry.listeningPorts]);
+
+  useEffect(() => {
+    if (telemetry.dockerOverview) {
+      setDocker(telemetry.dockerOverview);
+    }
+  }, [telemetry.dockerOverview]);
+
+  useEffect(() => {
+    if (telemetry.dockerStats.length > 0) {
+      const map: Record<string, DockerContainerStat> = {};
+      for (const s of telemetry.dockerStats) {
+        map[s.name] = s;
+      }
+      setDockerStats(map);
+    }
+  }, [telemetry.dockerStats]);
 
   const loadServicesAndPorts = useCallback(async () => {
     setLoadingServices(true);
@@ -154,10 +201,10 @@ export function SystemOpsView({ token, onRefreshAudit }: SystemOpsViewProps) {
   }, [token]);
 
   useEffect(() => {
-    if (activeTab === 'services') void loadServicesAndPorts();
+    if (activeTab === 'services' && !telemetry.servicesOverview) void loadServicesAndPorts();
     else if (activeTab === 'git') void loadGit();
-    else if (activeTab === 'docker') void loadDocker();
-  }, [activeTab, loadServicesAndPorts, loadGit, loadDocker]);
+    else if (activeTab === 'docker' && !telemetry.dockerOverview) void loadDocker();
+  }, [activeTab, telemetry.servicesOverview, telemetry.dockerOverview, loadServicesAndPorts, loadGit, loadDocker]);
 
   useEffect(() => {
     if (autoRefreshSec === 0) return;

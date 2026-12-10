@@ -25,9 +25,15 @@ import {
   PanelLeftOpen,
   Eye,
   EyeOff,
+  HardDriveDownload,
+  Sliders,
+  DatabaseBackup,
+  Gamepad2,
 } from 'lucide-react';
 import { api } from './lib/api';
 import { usePrivacy } from './lib/PrivacyContext';
+import { TelemetryProvider } from './lib/TelemetryContext';
+import { GlobalTransferDock, TransferProgressProvider } from './lib/TransferProgressContext';
 import { useToast } from './lib/ToastContext';
 import { VaultGate } from './components/VaultGate';
 import { TacticalMeshHudView } from './components/TacticalMeshHudView';
@@ -43,6 +49,10 @@ import { VirtualizationView } from './components/VirtualizationView';
 import { AndroidAdbView } from './components/AndroidAdbView';
 import { NetworkRadarView } from './components/NetworkRadarView';
 import { SecurityCenterView } from './components/SecurityCenterView';
+import { WindowsUpdatesTab } from './components/WindowsUpdatesTab';
+import { WindowsTweakerTab } from './components/WindowsTweakerTab';
+import { RegistryMaintenanceTab } from './components/RegistryMaintenanceTab';
+import { GamingOptimizerTab } from './components/GamingOptimizerTab';
 import { AuditSetupView } from './components/AuditSetupView';
 import { CommandPalette } from './components/CommandPalette';
 import type {
@@ -76,6 +86,10 @@ type NavSection =
   | 'resources'
   | 'ops'
   | 'virt'
+  | 'win-updates'
+  | 'win-tweaker'
+  | 'win-registry'
+  | 'win-gaming'
   | 'adb'
   | 'network-radar'
   | 'security'
@@ -115,42 +129,152 @@ interface NavItemDef {
 
 const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
   {
-    title: 'WORKSPACE',
+    title: 'COMMAND & WORKSPACE',
     items: [
-      { id: 'mesh-hud', index: '0', label: 'Feldman 3D HUD', breadcrumb: '3D Singularity Mesh, Radar & Telemetry', icon: Crosshair },
-      { id: 'workbench', index: '1', label: 'Workbench', breadcrumb: 'PowerShell, WSL2 & AI Copilot', icon: Terminal },
-      { id: 'workspace', index: '2', label: 'Files & Editor', breadcrumb: 'Multi-Workspace Explorer & Editor', icon: FolderOpen },
-      { id: 'scripts', index: '3', label: 'Macros & Watchdogs', breadcrumb: 'Saved Macros & Scheduled Jobs', icon: Bookmark },
+      {
+        id: 'mesh-hud',
+        index: '0',
+        label: 'Money 3D Command Deck',
+        breadcrumb: '3D Singularity Mesh, Radar & Live Telemetry',
+        icon: Crosshair,
+      },
+      {
+        id: 'workbench',
+        index: '1',
+        label: 'Terminal & Copilot',
+        breadcrumb: 'PowerShell 7, WSL2 & Multi-AI Copilot',
+        icon: Terminal,
+      },
+      {
+        id: 'workspace',
+        index: '2',
+        label: 'Workspace & Editor',
+        breadcrumb: 'Multi-Workspace Explorer & Code Editor',
+        icon: FolderOpen,
+      },
+      {
+        id: 'scripts',
+        index: '3',
+        label: 'Macros & Automation',
+        breadcrumb: 'Saved Macros & Scheduled Watchdogs',
+        icon: Bookmark,
+      },
     ],
   },
   {
-    title: 'AI & AGENTS',
+    title: 'AI & AUTONOMOUS AGENTS',
     items: [
-      { id: 'ai-studio', index: '4', label: 'AI Studio & Models', breadcrumb: 'Local Ollama VRAM, Arena & Modelfiles', icon: Cpu },
-      { id: 'agents', index: '5', label: 'Agent Hub', breadcrumb: 'Agents, Crews, RAG, MCP & Traces', icon: Bot },
+      {
+        id: 'ai-studio',
+        index: '4',
+        label: 'AI Model Studio',
+        breadcrumb: 'Local Ollama, HuggingFace GGUF, Providers & Arena',
+        icon: Cpu,
+      },
+      {
+        id: 'agents',
+        index: '5',
+        label: 'Autonomous Agent Hub',
+        breadcrumb: 'Tool-Use Loop, Crews, Cited RAG Vault & MCP',
+        icon: Bot,
+      },
     ],
   },
   {
-    title: 'SYSTEM & INFRA',
+    title: 'HARDWARE & INFRA',
     items: [
-      { id: 'resources', index: '6', label: 'Resources', breadcrumb: 'Live CPU, GPU, RAM, Disk & Net', icon: Activity },
-      { id: 'ops', index: '7', label: 'Services & Docker', breadcrumb: 'Windows Services, Ports, Git & Containers', icon: Server },
-      { id: 'virt', index: '8', label: 'VMs, WSL2 & Sandbox', breadcrumb: 'WSL2 Distros, Hyper-V/VBox & Sandbox', icon: Monitor },
-      { id: 'adb', index: '9', label: 'Android ADB & AI', breadcrumb: 'USB/Wi-Fi ADB Shell, Logcat AI & APKs', icon: Smartphone },
-      { id: 'network-radar', index: '10', label: 'Wi-Fi & LAN Radar', breadcrumb: 'Wi-Fi Spectrum, LAN Discovery & Sockets', icon: Radio },
+      {
+        id: 'resources',
+        index: '6',
+        label: 'Hardware Telemetry',
+        breadcrumb: 'Zero-Latency CPU, GPU, RAM, Disk & Net',
+        icon: Activity,
+      },
+      {
+        id: 'ops',
+        index: '7',
+        label: 'Services, Git & Docker',
+        breadcrumb: 'Windows Services, Listening Ports, Git & Containers',
+        icon: Server,
+      },
+      {
+        id: 'virt',
+        index: '8',
+        label: 'VMs, WSL2 & Sandbox',
+        breadcrumb: 'WSL2 Distros, Hyper-V/VBox & Windows Sandbox',
+        icon: Monitor,
+      },
     ],
   },
   {
-    title: 'SECURITY',
+    title: 'WINDOWS SYSTEM SUITE',
     items: [
-      { id: 'security', index: '11', label: 'Zero-Trust & DLP', breadcrumb: '2FA, AI DLP, FIM, Host Posture & JIT', icon: ShieldAlert },
-      { id: 'policies', index: '12', label: 'Policies & Audit', breadcrumb: 'App Access Matrix, Rules & SHA-256 Ledger', icon: Shield },
+      {
+        id: 'win-updates',
+        index: '9',
+        label: 'Drivers & Updates',
+        breadcrumb: 'WinGet, winget.run v2, Windows Update COM & PnP Drivers',
+        icon: HardDriveDownload,
+      },
+      {
+        id: 'win-tweaker',
+        index: '10',
+        label: 'Windows 10/11 Tweaker',
+        breadcrumb: 'Privacy, Debloat, Explorer & Performance with Auto .reg Backups',
+        icon: Sliders,
+      },
+      {
+        id: 'win-registry',
+        index: '11',
+        label: 'Registry & Backups',
+        breadcrumb: '.reg Snapshot Vault, Restore Points & Safe Orphan Scan',
+        icon: DatabaseBackup,
+      },
+      {
+        id: 'win-gaming',
+        index: '12',
+        label: 'Gaming Optimizer',
+        breadcrumb: 'Competitive FPS vs. Visuals, HAGS, MPO, NVIDIA & AMD Tuning',
+        icon: Gamepad2,
+      },
     ],
   },
   {
-    title: 'CONFIG & DEPLOY',
+    title: 'NETWORK & MOBILE',
     items: [
-      { id: 'audit', index: '13', label: 'Settings & IIS', breadcrumb: 'APIs, AI Routing, Alerts & Clean Install ZIP', icon: Settings },
+      {
+        id: 'network-radar',
+        index: '13',
+        label: 'Wi-Fi & LAN Radar',
+        breadcrumb: 'Wi-Fi Spectrum Sweep, LAN ARP & Sockets',
+        icon: Radio,
+      },
+      {
+        id: 'adb',
+        index: '14',
+        label: 'Android ADB Bridge',
+        breadcrumb: 'USB/Wi-Fi ADB Shell, Logcat AI & APKs',
+        icon: Smartphone,
+      },
+    ],
+  },
+  {
+    title: 'SECURITY & DEPLOYMENT',
+    items: [
+      {
+        id: 'security',
+        index: '15',
+        label: 'Zero-Trust & Policies',
+        breadcrumb: '2FA, DLP, PC Hardening, RDP Manager, Command Guardrails & Audit Ledger',
+        icon: Shield,
+      },
+      {
+        id: 'audit',
+        index: '16',
+        label: 'Host Settings & IIS',
+        breadcrumb: 'AI Failover, Alerts, Backups & Clean IIS Install ZIP',
+        icon: Settings,
+      },
     ],
   },
 ];
@@ -563,6 +687,8 @@ export default function App() {
   const ramPct = systemMetrics?.usedMemoryPct ?? 41;
 
   return (
+    <TelemetryProvider token={token}>
+    <TransferProgressProvider>
     <div className="min-h-screen bg-[#EEF2F6] dark:bg-[#0A0D0F] text-[#0F172A] dark:text-[#E6EDF3] flex font-mono">
       {/* Desktop Sidebar (Collapsible 256px / 68px) */}
       <aside
@@ -578,14 +704,14 @@ export default function App() {
           {!sidebarCollapsed && (
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-6 h-6 shrink-0 flex items-center justify-center bg-[#E0F2FE] dark:bg-[#FF8A00]/15 border border-[#0284C7] dark:border-[#FF8A00] text-[#0284C7] dark:text-[#FF8A00] font-display font-bold text-xs">
-                F
+                M
               </span>
               <div className="min-w-0">
                 <span className="block font-display text-xs font-bold tracking-wider uppercase whitespace-nowrap text-[#0F172A] dark:text-[#E6EDF3]">
-                  MONEYDECK // MESH
+                  MONEYDECK // 3D
                 </span>
                 <span className="block text-[9px] tracking-widest uppercase text-[#0284C7] dark:text-[#3FB950] truncate">
-                  TACTICAL HUD · TTY0
+                  COMMAND DECK · TTY0
                 </span>
               </div>
             </div>
@@ -686,7 +812,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
-            title={darkMode ? 'Switch to Paper White Light Mode' : 'Switch to Feldman Amber Dark HUD'}
+            title={darkMode ? 'Switch to Paper White Light Mode' : 'Switch to Money Amber Dark HUD'}
             className={`w-full flex items-center justify-center gap-2 tui-pane border border-[#CBD5E1] dark:border-[#263038] bg-[#F8FAFC] dark:bg-transparent text-[#0F172A] dark:text-[#E6EDF3] hover:bg-[#E0F2FE] hover:border-[#38BDF8] hover:text-[#0369A1] dark:hover:bg-[#161D24] transition-colors whitespace-nowrap ${
               sidebarCollapsed ? 'p-2' : 'px-3 py-2'
             }`}
@@ -699,7 +825,7 @@ export default function App() {
             ) : (
               <>
                 <Moon className="w-3.5 h-3.5 shrink-0 text-[#0284C7]" aria-hidden="true" />
-                {!sidebarCollapsed && <span>Feldman Dark HUD</span>}
+                {!sidebarCollapsed && <span>Money Dark HUD</span>}
               </>
             )}
           </button>
@@ -716,7 +842,7 @@ export default function App() {
           />
           <div className="relative z-10 w-64 max-w-[82vw] bg-white dark:bg-[#101418] h-full flex flex-col border-r border-[#CBD2D9] dark:border-[#263038]">
             <div className="h-14 px-4 flex items-center justify-between border-b border-[#CBD2D9] dark:border-[#263038]">
-              <span className="font-display text-sm font-bold">MONEYDECK // MESH</span>
+              <span className="font-display text-sm font-bold">MONEYDECK // 3D</span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -767,7 +893,7 @@ export default function App() {
                 className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium tui-pane border border-[#CBD5E1] dark:border-[#263038] bg-[#F8FAFC] dark:bg-transparent text-[#0F172A] dark:text-[#E6EDF3]"
               >
                 {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5 text-[#0284C7]" />}
-                <span>{darkMode ? 'Paper White Mode' : 'Feldman Dark HUD'}</span>
+                <span>{darkMode ? 'Paper White Mode' : 'Money Dark HUD'}</span>
               </button>
             </div>
           </div>
@@ -780,7 +906,7 @@ export default function App() {
         <header className="bg-white dark:bg-[#101418] border-b border-[#CBD5E1] dark:border-[#263038] shrink-0">
           <div className="h-16 px-4 sm:px-5 flex items-center justify-between gap-4">
             {/* Left Brand & Active Route */}
-            <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-3 min-w-0 flex-1">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
@@ -811,7 +937,7 @@ export default function App() {
             </div>
 
             {/* Center Tactical Telemetry Strip */}
-            <div className="hidden xl:flex items-center gap-5 px-4 py-1.5 border-x border-[#CBD5E1] dark:border-[#263038] tabular-nums">
+            <div className="hidden 2xl:flex shrink-0 items-center gap-5 px-4 py-1.5 border-x border-[#CBD5E1] dark:border-[#263038] tabular-nums">
               <div>
                 <span className="block font-display text-sm font-bold text-[#0F172A] dark:text-[#E6EDF3]">
                   {uptimeMm}:{uptimeSs}
@@ -854,8 +980,9 @@ export default function App() {
               </div>
             </div>
 
-            {/* Right Controls + Live Mission Clock */}
+            {/* Right Controls + Global Transfer Dock + Live Mission Clock */}
             <div className="flex items-center gap-2 shrink-0">
+              <GlobalTransferDock />
               <div className="hidden 2xl:block text-right pr-2 border-r border-[#CBD5E1] dark:border-[#263038] tabular-nums">
                 <span className="block font-display text-sm font-bold tracking-wider text-[#0F172A] dark:text-[#E6EDF3]">
                   {clockTime}
@@ -995,7 +1122,9 @@ export default function App() {
                   aiUsage={aiUsage}
                   auditEntries={auditEntries}
                   executionMode={executionMode}
-                  onNavigate={(section) => setActiveNav(section as NavSection)}
+                  onNavigate={(section) =>
+                    setActiveNav((section === 'policies' ? 'security' : section) as NavSection)
+                  }
                   onLaunchAgentInWorkbench={handleLaunchAgent}
                   onSendCommandToWorkbench={(command, label) => {
                     setPendingCommandDraft({ command, label });
@@ -1097,6 +1226,7 @@ export default function App() {
                 <LocalAiStudioView
                   token={token}
                   connections={connections}
+                  onConnectionsUpdated={setConnections}
                   onSendCommandToWorkbench={(command, label) => {
                     setPendingCommandDraft({ command, label });
                     setActiveNav('workbench');
@@ -1147,6 +1277,22 @@ export default function App() {
                   }}
                   onRefreshAudit={refreshAudit}
                 />
+              )}
+
+              {activeNav === 'win-updates' && (
+                <WindowsUpdatesTab token={token} onRefreshAudit={refreshAudit} />
+              )}
+
+              {activeNav === 'win-tweaker' && (
+                <WindowsTweakerTab token={token} onRefreshAudit={refreshAudit} />
+              )}
+
+              {activeNav === 'win-registry' && (
+                <RegistryMaintenanceTab token={token} onRefreshAudit={refreshAudit} />
+              )}
+
+              {activeNav === 'win-gaming' && (
+                <GamingOptimizerTab token={token} onRefreshAudit={refreshAudit} />
               )}
 
               {activeNav === 'adb' && (
@@ -1238,6 +1384,8 @@ export default function App() {
         onLockVault={handleLockVault}
       />
     </div>
+    </TransferProgressProvider>
+    </TelemetryProvider>
   );
 }
 

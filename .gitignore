@@ -8,3 +8,7 @@ coverage/
 !.env.example
 .moneydeck-state.json
 .commanddeck-state.json
+*.bak.json
+.playwright-cli/
+logs/
+models/

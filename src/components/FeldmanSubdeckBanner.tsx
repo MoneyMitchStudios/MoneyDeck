@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { Crosshair } from 'lucide-react';
-import { api } from '../lib/api';
 import { useIsDarkTheme } from '../lib/useIsDarkTheme';
 import { usePrivacy } from '../lib/PrivacyContext';
+import { useTelemetryStore } from '../lib/TelemetryContext';
 import {
   buildSubdeckVisualModel,
   type MatrixCellLevel,
@@ -87,69 +87,23 @@ export function FeldmanSubdeckBanner({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const isDark = useIsDarkTheme();
   const { mHost } = usePrivacy();
+  const telemetry = useTelemetryStore();
 
-  const [resourceSnap, setResourceSnap] = useState<ResourceSnapshot | null>(null);
-  const [radarOverview, setRadarOverview] = useState<NetworkRadarOverview | null>(null);
-  const [adbOverview, setAdbOverview] = useState<AdbOverview | null>(null);
+  const resourceSnap: ResourceSnapshot | null = telemetry.latestResource;
+  const radarOverview: NetworkRadarOverview | null = telemetry.networkRadar;
+  const adbOverview: AdbOverview | null = telemetry.adbOverview;
 
   // Rolling real RX/TX history (for network-radar mini-scope) and CPU history (for workbench/sysops)
   const netRateHistoryRef = useRef<number[]>([]);
   const cpuHistoryRef = useRef<number[]>([]);
 
-  // Poll live real OS telemetry every 4s (cores, disks, top processes, network I/O, Node runtime)
   useEffect(() => {
-    if (!token) return;
-    let alive = true;
-
-    const loadResources = async () => {
-      try {
-        const snap = await api.getSystemResources(token);
-        if (!alive) return;
-        setResourceSnap(snap);
-        const totalRate = (snap.network.rxBytesPerSec || 0) + (snap.network.txBytesPerSec || 0);
-        netRateHistoryRef.current = [...netRateHistoryRef.current.slice(-17), totalRate];
-        cpuHistoryRef.current = [...cpuHistoryRef.current.slice(-17), snap.cpu.totalPct];
-      } catch {
-        // Non-blocking telemetry
-      }
-    };
-
-    void loadResources();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void loadResources();
-    }, 4000);
-
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [token]);
-
-  // Fetch section-specific live sensors on demand (Network Radar / Android ADB)
-  useEffect(() => {
-    if (!token) return;
-    let alive = true;
-
-    if (sectionId === 'network-radar' && !radarOverview) {
-      api
-        .getNetworkRadarOverview(token)
-        .then((res) => {
-          if (alive) setRadarOverview(res);
-        })
-        .catch(() => {});
-    } else if ((sectionId === 'adb' || sectionId === 'android-adb') && !adbOverview) {
-      api
-        .getAdbOverview(token)
-        .then((res) => {
-          if (alive) setAdbOverview(res);
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      alive = false;
-    };
-  }, [token, sectionId, radarOverview, adbOverview]);
+    if (!resourceSnap) return;
+    const totalRate =
+      (resourceSnap.network.rxBytesPerSec || 0) + (resourceSnap.network.txBytesPerSec || 0);
+    netRateHistoryRef.current = [...netRateHistoryRef.current.slice(-17), totalRate];
+    cpuHistoryRef.current = [...cpuHistoryRef.current.slice(-17), resourceSnap.cpu.totalPct];
+  }, [resourceSnap]);
 
   const activeWs =
     workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null;
@@ -674,6 +628,74 @@ export function FeldmanSubdeckBanner({
           break;
         }
 
+        case 'win-updates': {
+          // Drivers & Updates: WinGet / WUA download bars + pulsing sync ring
+          for (let i = 0; i < 4; i++) {
+            const bx = 10 + i * 11;
+            const bh = 12 + ((Math.sin(phase * 1.4 + i) + 1) * 0.5) * (h - 26);
+            ctx.fillStyle = i % 2 === 0 ? pal.primary : pal.ok;
+            ctx.fillRect(bx, h - 10 - bh, 7, bh);
+          }
+          const rx = w - 18;
+          ctx.beginPath();
+          ctx.arc(rx, cy, 10, phase, phase + Math.PI * 1.35);
+          ctx.strokeStyle = pal.primary;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          break;
+        }
+
+        case 'win-tweaker': {
+          // Windows 10/11 Tweaker: animated policy slider channels
+          const tracks = 4;
+          for (let i = 0; i < tracks; i++) {
+            const ty = 13 + i * 14;
+            ctx.fillStyle = pal.grid;
+            ctx.fillRect(10, ty, w - 20, 4);
+            const pos = 12 + ((Math.sin(phase * 0.9 + i * 1.3) + 1) * 0.5) * (w - 30);
+            ctx.fillStyle = i % 2 === 0 ? pal.ok : pal.primary;
+            ctx.fillRect(pos, ty - 2, 6, 8);
+          }
+          break;
+        }
+
+        case 'win-registry': {
+          // Registry Maintenance & Backups: stacked .reg vault key blocks + lock ring
+          for (let i = 0; i < 3; i++) {
+            const by = 12 + i * 16;
+            const fillW = w - 30 - i * 8;
+            ctx.fillStyle = i === 0 ? pal.primarySoft : pal.okSoft;
+            ctx.fillRect(10, by, fillW, 10);
+            ctx.strokeStyle = i === 0 ? pal.primary : pal.ok;
+            ctx.lineWidth = 1.1;
+            ctx.strokeRect(10, by, fillW, 10);
+          }
+          ctx.beginPath();
+          ctx.arc(w - 15, cy, 7, 0, Math.PI * 2);
+          ctx.strokeStyle = pal.bright;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          break;
+        }
+
+        case 'win-gaming': {
+          // Gaming Optimizer: low-latency frame-pacing waveform + GPU core equalizer
+          const coreList = s.cores.length > 0 ? s.cores.slice(0, 5) : [{ core: 0, usagePct: s.cpuPct }];
+          coreList.forEach((c, idx) => {
+            const ratio = Math.max(0.2, Math.min(1, c.usagePct / 100));
+            const bh = ratio * (h - 22);
+            const x = 9 + idx * 10;
+            ctx.fillStyle = c.usagePct > 75 ? pal.err : c.usagePct > 40 ? pal.primary : pal.ok;
+            ctx.fillRect(x, h - 10 - bh, 7, bh);
+          });
+          ctx.beginPath();
+          const waveY = cy + Math.sin(phase * 2.2) * 10;
+          ctx.arc(w - 14, waveY, 4, 0, Math.PI * 2);
+          ctx.fillStyle = pal.bright;
+          ctx.fill();
+          break;
+        }
+
         case 'runtime-pulse':
         default: {
           // Settings & IIS: Node runtime heap ring + RAM ring + loopback heartbeat
@@ -755,7 +777,7 @@ export function FeldmanSubdeckBanner({
                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider border border-[#38BDF8] dark:border-[#FF8A00]/60 bg-[#E0F2FE] dark:bg-[#FF8A00]/10 text-[#0369A1] dark:text-[#FF8A00] hover:bg-[#BAE6FD] dark:hover:bg-[#FF8A00]/20 transition-colors"
               >
                 <Crosshair className="w-3 h-3" aria-hidden="true" />
-                <span>[0] 3D HUD</span>
+                <span>[0] 3D DECK</span>
               </button>
               <span className="text-[9px] text-[#64748B] dark:text-[#9E8264] tabular-nums truncate">
                 WS: {activeWs?.name ?? 'Primary'}

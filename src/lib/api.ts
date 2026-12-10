@@ -34,6 +34,7 @@ import type {
   GitStatusSummary,
   KnownLanDevice,
   ListeningPortEntry,
+  LocalAiSoftwareActionResult,
   LocalRuntimeOverview,
   LocalVmInfo,
   McpToolServer,
@@ -52,6 +53,9 @@ import type {
   StackReadinessCheck,
   SystemInfo,
   SystemMetrics,
+  TelemetryBootstrapPayload,
+  TelemetryStreamFastTickEvent,
+  TelemetryStreamSubsystemEvent,
   VmOverview,
   VmProvisionPayload,
   VmProvisionResult,
@@ -61,12 +65,24 @@ import type {
   WorkspaceProfile,
   WorkspaceSearchMatch,
   NetworkRadarOverview,
+  AutonomousAgentRunResult,
+  HuggingFaceGgufRepo,
   HyperVHostStatus,
   HyperVSetupPayload,
   HyperVSetupResult,
+  LocalGgufFileEntry,
+  RagCitedQaResponse,
   WslConfigSettings,
   WslInstallResult,
   WslOverview,
+  WinSuiteEnvProbe,
+  DriversUpdatesScanResult,
+  WinTweakItem,
+  RegistryBackupSnapshot,
+  RegistryAuditFinding,
+  GamingOptimizerOverview,
+  GamingProfileMode,
+  PcHardeningPosture,
 } from '../types/moneydeck';
 
 export class ApiError extends Error {
@@ -186,8 +202,41 @@ export const api = {
     return requestJson<SystemMetrics>('/api/system/metrics', token);
   },
 
-  getSystemResources(token: string) {
-    return requestJson<ResourceSnapshot>('/api/system/resources', token);
+  getSystemResources(token: string, forceFresh = false) {
+    return requestJson<ResourceSnapshot>(
+      forceFresh ? '/api/system/resources?fresh=1' : '/api/system/resources',
+      token
+    );
+  },
+
+  getTelemetryBootstrap(token: string) {
+    return requestJson<TelemetryBootstrapPayload>('/api/telemetry/bootstrap', token);
+  },
+
+  async streamTelemetry(
+    token: string,
+    callbacks: {
+      onFastTick?: (event: TelemetryStreamFastTickEvent) => void;
+      onSubsystemUpdate?: (event: TelemetryStreamSubsystemEvent) => void;
+    },
+    signal?: AbortSignal
+  ): Promise<void> {
+    const res = await fetch('/api/telemetry/stream', {
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
+      signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiError((data as { error?: string }).error || `Telemetry stream failed (${res.status})`, res.status);
+    }
+    await consumeSseStream(res, (event, payload) => {
+      if (event === 'fast-tick') {
+        callbacks.onFastTick?.(payload as TelemetryStreamFastTickEvent);
+      } else if (event === 'subsystem-update') {
+        callbacks.onSubsystemUpdate?.(payload as TelemetryStreamSubsystemEvent);
+      }
+    });
   },
 
   testGeminiConnection(token: string, model?: GeminiModelId, connectionId?: string) {
@@ -1411,6 +1460,33 @@ export const api = {
     return requestJson<{ history: ArenaBenchmarkRecord[] }>('/api/local-ai/arena/history', token);
   },
 
+  installLocalAiSoftware(
+    token: string,
+    payload: { target: 'ollama' | 'lmstudio'; initialModel?: string }
+  ) {
+    return requestJson<LocalAiSoftwareActionResult>('/api/local-ai/software/install', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  startLocalAiServer(token: string, target: 'ollama' | 'lmstudio') {
+    return requestJson<LocalAiSoftwareActionResult>('/api/local-ai/software/start-server', token, {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    });
+  },
+
+  downloadLocalAiModel(
+    token: string,
+    payload: { target: 'ollama' | 'lmstudio'; model: string }
+  ) {
+    return requestJson<LocalAiSoftwareActionResult>('/api/local-ai/models/download', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   // [5] Agent Hub: MCP Probe, SSE Pipeline Stream, Semantic RAG
   probeMcpServer(token: string, id: string) {
     return requestJson<{ server: McpToolServer; ok: boolean; message: string }>(
@@ -1704,7 +1780,367 @@ export const api = {
     }
     return res.blob();
   },
+
+  // HuggingFace GGUF Search, Streamed Downloader & 1-Click Ollama Import
+  searchHuggingFaceGguf(token: string, query = '', category = 'ALL') {
+    return requestJson<{
+      repos: HuggingFaceGgufRepo[];
+      source: 'huggingface-live' | 'curated-registry';
+      hostVramGb: number;
+      hostRamGb: number;
+      localFiles: LocalGgufFileEntry[];
+    }>(
+      `/api/local-ai/hf/search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}`,
+      token
+    );
+  },
+
+  getLocalGgufFiles(token: string) {
+    return requestJson<{ files: LocalGgufFileEntry[] }>('/api/local-ai/hf/local-files', token);
+  },
+
+  async streamHuggingFaceGgufDownload(
+    token: string,
+    payload: { repoId: string; filename: string; expectedBytes?: number },
+    onProgress: (frame: {
+      status?: string;
+      downloadedBytes?: number;
+      totalBytes?: number;
+      speedBytesPerSec?: number;
+      etaSeconds?: number | null;
+      pct?: number;
+      done?: boolean;
+      ok?: boolean;
+      message?: string;
+      savedFile?: LocalGgufFileEntry;
+      localFiles?: LocalGgufFileEntry[];
+    }) => void,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; message: string; localFiles?: LocalGgufFileEntry[] }> {
+    const res = await fetch('/api/local-ai/hf/download-stream', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new ApiError('Failed to start HuggingFace GGUF stream.', res.status);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let finalOutcome: { ok: boolean; message: string; localFiles?: LocalGgufFileEntry[] } = {
+      ok: false,
+      message: 'GGUF download stream ended unexpectedly.',
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx = buf.indexOf('\n\n');
+      while (idx !== -1) {
+        const block = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 2);
+        idx = buf.indexOf('\n\n');
+        for (const line of block.split('\n')) {
+          if (line.startsWith('data:')) {
+            try {
+              const parsed = JSON.parse(line.slice(5).trim());
+              onProgress(parsed);
+              if (parsed.done) {
+                finalOutcome = {
+                  ok: Boolean(parsed.ok),
+                  message: String(parsed.message || ''),
+                  localFiles: parsed.localFiles,
+                };
+              }
+            } catch {
+              // ignore malformed SSE line
+            }
+          }
+        }
+      }
+    }
+    return finalOutcome;
+  },
+
+  importLocalGgufToOllama(
+    token: string,
+    payload: {
+      filename: string;
+      modelName: string;
+      systemPrompt?: string;
+      numCtx?: number;
+      temperature?: number;
+    }
+  ) {
+    return requestJson<{
+      ok: boolean;
+      modelfile: string;
+      modelfilePath: string;
+      message: string;
+    }>('/api/local-ai/hf/import-ollama', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Deep RAG Knowledge Vault: Streamed Indexing + Cited Q&A
+  async streamRagIndex(
+    token: string,
+    folders: string[],
+    onProgress: (frame: {
+      status?: string;
+      filesProcessed?: number;
+      chunksCreated?: number;
+      currentFile?: string;
+      pct?: number;
+      done?: boolean;
+      ragStatus?: RagIndexStatus;
+    }) => void
+  ): Promise<RagIndexStatus | null> {
+    const res = await fetch('/api/rag/index-stream', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ folders }),
+    });
+    if (!res.ok || !res.body) {
+      throw new ApiError('Failed to start RAG indexing stream.', res.status);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let finalStatus: RagIndexStatus | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx = buf.indexOf('\n\n');
+      while (idx !== -1) {
+        const block = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 2);
+        idx = buf.indexOf('\n\n');
+        for (const line of block.split('\n')) {
+          if (line.startsWith('data:')) {
+            try {
+              const parsed = JSON.parse(line.slice(5).trim());
+              onProgress(parsed);
+              if (parsed.done && parsed.ragStatus) {
+                finalStatus = parsed.ragStatus as RagIndexStatus;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+    return finalStatus;
+  },
+
+  askRagKnowledgeVault(
+    token: string,
+    payload: { question: string; mode?: 'keyword' | 'semantic' }
+  ) {
+    return requestJson<RagCitedQaResponse>('/api/rag/ask', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Autonomous Agent Workflows with Live PowerShell Tool-Use Loop
+  runAutonomousAgentWorkflow(
+    token: string,
+    payload: { goal: string; agentId: string; approveMutating?: boolean }
+  ) {
+    return requestJson<AutonomousAgentRunResult>('/api/agents/autonomous/run', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Windows System Suite (Updates & Drivers, Tweaker, Registry Backup/Maintenance, Gaming Optimizer)
+  getWinSuiteEnv(token: string) {
+    return requestJson<{ env: WinSuiteEnvProbe }>('/api/win-suite/env', token);
+  },
+
+  scanWinSuiteUpdates(token: string, query = '') {
+    return requestJson<DriversUpdatesScanResult>(
+      `/api/win-suite/updates?q=${encodeURIComponent(query)}`,
+      token
+    );
+  },
+
+  upgradeWinGetPackage(token: string, packageId: string) {
+    return requestJson<{
+      ok: boolean;
+      executedOnHost: boolean;
+      message: string;
+      output: string;
+    }>('/api/win-suite/updates/upgrade', token, {
+      method: 'POST',
+      body: JSON.stringify({ packageId }),
+    });
+  },
+
+  getWinSuiteTweaks(token: string) {
+    return requestJson<{ env: WinSuiteEnvProbe; tweaks: WinTweakItem[] }>(
+      '/api/win-suite/tweaks',
+      token
+    );
+  },
+
+  applyWinSuiteTweak(
+    token: string,
+    payload: { tweakId: string; action: 'apply' | 'undo'; createRestorePoint?: boolean }
+  ) {
+    return requestJson<{
+      ok: boolean;
+      executedOnHost: boolean;
+      snapshot: RegistryBackupSnapshot;
+      message: string;
+      script: string;
+    }>('/api/win-suite/tweaks/apply', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getRegistryBackups(token: string) {
+    return requestJson<{ snapshots: RegistryBackupSnapshot[] }>(
+      '/api/win-suite/registry/backups',
+      token
+    );
+  },
+
+  createRegistryBackup(
+    token: string,
+    payload: { label: string; hives: string[]; createRestorePoint?: boolean }
+  ) {
+    return requestJson<{ snapshot: RegistryBackupSnapshot }>(
+      '/api/win-suite/registry/backups',
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  restoreRegistryBackup(token: string, snapshotId: string) {
+    return requestJson<{ ok: boolean; executedOnHost: boolean; message: string }>(
+      '/api/win-suite/registry/restore',
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({ snapshotId }),
+      }
+    );
+  },
+
+  scanRegistryAudit(token: string) {
+    return requestJson<{
+      platform: string;
+      findings: RegistryAuditFinding[];
+      totalReclaimBytes: number;
+      note?: string;
+    }>('/api/win-suite/registry/audit', token);
+  },
+
+  cleanRegistryAudit(
+    token: string,
+    payload: { title: string; cleanScript: string; createRestorePoint?: boolean }
+  ) {
+    return requestJson<{
+      ok: boolean;
+      executedOnHost: boolean;
+      snapshot: RegistryBackupSnapshot;
+      message: string;
+    }>('/api/win-suite/registry/clean', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getGamingOptimizerOverview(token: string) {
+    return requestJson<GamingOptimizerOverview>('/api/win-suite/gaming', token);
+  },
+
+  applyGamingOptimizer(
+    token: string,
+    payload: {
+      mode?: GamingProfileMode;
+      settingId?: string;
+      targetMode?: GamingProfileMode;
+      createRestorePoint?: boolean;
+    }
+  ) {
+    return requestJson<{
+      ok: boolean;
+      executedOnHost: boolean;
+      snapshot: RegistryBackupSnapshot;
+      message: string;
+      script: string;
+    }>('/api/win-suite/gaming/apply', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async downloadNvidiaNipProfile(token: string, mode: GamingProfileMode): Promise<Blob> {
+    const res = await fetch(`/api/win-suite/gaming/nip?mode=${encodeURIComponent(mode)}`, {
+      credentials: 'same-origin',
+      headers: buildAuthHeaders(token),
+    });
+    if (!res.ok) {
+      throw new ApiError('Failed to download .nip profile.', res.status);
+    }
+    return res.blob();
+  },
+
+  // Expanded PC Security & RDP Hardening Manager
+  getPcHardeningPosture(token: string) {
+    return requestJson<PcHardeningPosture>('/api/security/hardening', token);
+  },
+
+  applyPcHardening(
+    token: string,
+    payload: {
+      rdpEnabled: boolean;
+      nlaRequired: boolean;
+      port: number;
+      syncFirewall: boolean;
+      disableSmbv1: boolean;
+      disableLlmnr: boolean;
+      enableDefenderRealtime: boolean;
+      enableAsrRuleIds?: string[];
+      createRestorePoint?: boolean;
+    }
+  ) {
+    return requestJson<{
+      ok: boolean;
+      executedOnHost: boolean;
+      snapshot: RegistryBackupSnapshot;
+      message: string;
+      script: string;
+    }>('/api/security/hardening', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  logoffRdpSession(token: string, sessionId: number) {
+    return requestJson<{ ok: boolean; executedOnHost: boolean; message: string }>(
+      '/api/security/rdp/logoff',
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({ sessionId }),
+      }
+    );
+  },
 };
-
-
-

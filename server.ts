@@ -30,6 +30,8 @@ import {
 } from './src/server/defaults.ts';
 import {
   appendAgentTrace,
+  buildAutonomousToolSequence,
+  buildGroundedRagFallbackAnswer,
   buildWorkspaceRagIndex,
   extractTemplateVariables,
   probeMcpServer,
@@ -48,10 +50,18 @@ import {
   validateCronExpression,
 } from './src/server/jobScheduler.ts';
 import {
+  buildWindowsLmStudioInstallerScript,
+  buildWindowsOllamaInstallerScript,
   controlLmStudioModel,
   createOllamaCustomModel,
+  downloadModelViaCli,
   inspectLocalAiRuntime,
+  listLocalGgufFiles,
   manageOllamaModel,
+  registerLocalGgufInOllama,
+  searchHuggingFaceGgufRepos,
+  startLocalAiDaemon,
+  streamHuggingFaceGgufDownload,
   streamOllamaPull,
 } from './src/server/localAiManager.ts';
 import {
@@ -152,7 +162,41 @@ import {
   probeLanDevicePorts,
   sendWakeOnLanPacket,
 } from './src/server/networkScanner.ts';
+import {
+  applyGamingPresetOrSetting,
+  applyPcHardeningChanges,
+  applyWindowsTweak,
+  buildNvidiaProfileInspectorXml,
+  cleanRegistryAuditItem,
+  createRegistryBackupSnapshot,
+  disconnectRdpSession,
+  getCuratedWindowsTweaksCatalog,
+  getGamingOptimizerOverview,
+  inspectPcHardeningPosture,
+  listRegistryBackups,
+  probeWindowsSuiteEnvironment,
+  restoreRegistryBackupSnapshot,
+  runWingetUpgradePackage,
+  scanDriversAndSoftwareUpdates,
+  scanRegistryAndCacheHygiene,
+} from './src/server/windowsSuite.ts';
 import { buildCleanInstallZip } from './src/server/zipBuilder.ts';
+import {
+  getCachedOrFreshAdbOverview,
+  getCachedOrFreshDockerOverview,
+  getCachedOrFreshDockerStats,
+  getCachedOrFreshListeningPorts,
+  getCachedOrFreshLocalAiRuntime,
+  getCachedOrFreshNetworkRadar,
+  getCachedOrFreshResourceSnapshot,
+  getCachedOrFreshServicesOverview,
+  getCachedOrFreshVmOverview,
+  getCachedOrFreshWslOverview,
+  getTelemetryBootstrapPayload,
+  refreshTelemetryTierNow,
+  startTelemetryDaemon,
+  subscribeTelemetryStream,
+} from './src/server/telemetryDaemon.ts';
 import type {
   AgentConfig,
   AgentMemoryFact,
@@ -167,6 +211,7 @@ import type {
   ArenaBenchmarkRecord,
   ArenaModelResult,
   AuditEntry,
+  AutonomousAgentStep,
   DeckSettings,
   ExecutionMode,
   FimFileRecord,
@@ -174,6 +219,7 @@ import type {
   KnownLanDevice,
   McpToolServer,
   PromptTemplate,
+  RagCitedQaResponse,
   RiskTier,
   SavedScript,
   ScheduledJob,
@@ -679,6 +725,12 @@ const VALID_MODES = new Set<ExecutionMode>(['safe-allowlist', 'approval-required
 const VALID_ACCESS_LEVELS = new Set<AppAccessLevel>(['blocked', 'read-only', 'scoped', 'full-access']);
 
 async function startServer() {
+  startTelemetryDaemon({
+    getWorkspaceRoot: () => WORKSPACE_ROOT,
+    getConnections: () => state.connections,
+    getKnownLanDevices: () => state.knownLanDevices,
+  });
+
   const app = express();
   app.set('trust proxy', 'loopback');
   app.use(express.json({ limit: '512kb' }));
@@ -974,13 +1026,51 @@ async function startServer() {
     });
   });
 
-  app.get('/api/system/resources', requireAuth, async (_req, res) => {
+  app.get('/api/system/resources', requireAuth, async (req, res) => {
     try {
-      const snapshot = await collectResourceSnapshot(WORKSPACE_ROOT);
+      const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+      const snapshot = await getCachedOrFreshResourceSnapshot(forceFresh);
       res.json(snapshot);
     } catch {
       res.status(500).json({ error: 'Unable to sample live host resources.' });
     }
+  });
+
+  // Zero-Latency Pre-Warmed Telemetry Bootstrap (45-Sample Ring Buffer + All Subsystem Caches)
+  app.get('/api/telemetry/bootstrap', requireAuth, async (_req, res) => {
+    try {
+      const payload = await getTelemetryBootstrapPayload();
+      res.json(payload);
+    } catch {
+      res.status(500).json({ error: 'Unable to build telemetry bootstrap payload.' });
+    }
+  });
+
+  // Live Multiplexed Server-Sent Events (SSE) Telemetry Push Stream
+  app.get('/api/telemetry/stream', requireAuth, (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const unsubscribe = subscribeTelemetryStream((eventName, payload) => {
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    });
+
+    const keepAliveTimer = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        // Ignore write error on closed socket
+      }
+    }, 15_000);
+    keepAliveTimer.unref?.();
+
+    req.on('close', () => {
+      clearInterval(keepAliveTimer);
+      unsubscribe();
+    });
   });
 
   app.post('/api/diagnostics/gemini', requireAuth, async (req, res) => {
@@ -2219,8 +2309,9 @@ async function startServer() {
   });
 
   // System Ops: Services, Listening Ports, Git Workbench, Docker Stacks
-  app.get('/api/ops/services', requireAuth, async (_req, res) => {
-    const data = await listSystemServices();
+  app.get('/api/ops/services', requireAuth, async (req, res) => {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const data = await getCachedOrFreshServicesOverview(forceFresh);
     res.json(data);
   });
 
@@ -2232,6 +2323,7 @@ async function startServer() {
       return;
     }
     const result = await controlSystemService(name, action);
+    void refreshTelemetryTierNow('ops');
     appendAudit({
       id: `svc-${crypto.randomUUID().slice(0, 8)}`,
       timestamp: new Date().toISOString(),
@@ -2247,8 +2339,9 @@ async function startServer() {
     res.status(result.ok ? 200 : 400).json(result);
   });
 
-  app.get('/api/ops/ports', requireAuth, async (_req, res) => {
-    const data = await listListeningPorts();
+  app.get('/api/ops/ports', requireAuth, async (req, res) => {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const data = await getCachedOrFreshListeningPorts(forceFresh);
     res.json(data);
   });
 
@@ -2359,8 +2452,9 @@ async function startServer() {
     }
   });
 
-  app.get('/api/ops/docker', requireAuth, async (_req, res) => {
-    const overview = await getDockerOverview();
+  app.get('/api/ops/docker', requireAuth, async (req, res) => {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const overview = await getCachedOrFreshDockerOverview(forceFresh);
     res.json(overview);
   });
 
@@ -2797,13 +2891,9 @@ async function startServer() {
   // =========================================================================
   // Local AI Runtime Manager (Ollama / LM Studio VRAM, Pull, Modelfile, Arena)
   // =========================================================================
-  app.get('/api/local-ai/runtime', requireAuth, async (_req, res) => {
-    const ollamaConn = state.connections.find((c) => c.provider === 'ollama');
-    const lmConn = state.connections.find((c) => c.id === 'conn-lmstudio');
-    const overview = await inspectLocalAiRuntime(
-      ollamaConn?.baseUrl || 'http://127.0.0.1:11434',
-      lmConn?.baseUrl || 'http://127.0.0.1:1234'
-    );
+  app.get('/api/local-ai/runtime', requireAuth, async (req, res) => {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const overview = await getCachedOrFreshLocalAiRuntime(forceFresh);
     res.json(overview);
   });
 
@@ -3404,8 +3494,9 @@ async function startServer() {
   // =========================================================================
   // Virtualization: WSL2 Distros, Hyper-V / VirtualBox VMs, Snapshots, Sandbox
   // =========================================================================
-  app.get('/api/virt/wsl', requireAuth, async (_req, res) => {
-    const overview = await listWslDistros();
+  app.get('/api/virt/wsl', requireAuth, async (req, res) => {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const overview = await getCachedOrFreshWslOverview(forceFresh);
     res.json(overview);
   });
 
@@ -3417,6 +3508,7 @@ async function startServer() {
       return;
     }
     const result = await controlWslDistro(distro, action);
+    void refreshTelemetryTierNow('virt');
     appendAudit({
       id: `wsl-${crypto.randomUUID().slice(0, 8)}`,
       timestamp: new Date().toISOString(),
@@ -3440,6 +3532,7 @@ async function startServer() {
     const distro = typeof req.body?.distro === 'string' ? req.body.distro.trim() : '';
     const webDownload = req.body?.webDownload !== false;
     const result = await installWslDistro(distro, webDownload);
+    void refreshTelemetryTierNow('virt');
     appendAudit({
       id: `wsl-inst-${crypto.randomUUID().slice(0, 8)}`,
       timestamp: new Date().toISOString(),
@@ -3459,8 +3552,9 @@ async function startServer() {
     res.json(result);
   });
 
-  app.get('/api/virt/vms', requireAuth, async (_req, res) => {
-    const overview = await listLocalVms(WORKSPACE_ROOT);
+  app.get('/api/virt/vms', requireAuth, async (req, res) => {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const overview = await getCachedOrFreshVmOverview(WORKSPACE_ROOT, forceFresh);
     res.json(overview);
   });
 
@@ -3874,9 +3968,10 @@ async function startServer() {
   // ============================================================================
   // Android ADB Terminal, Wireless Pairing, Logcat & AI Device Diagnostics
   // ============================================================================
-  app.get('/api/adb/overview', requireAuth, async (_req, res) => {
+  app.get('/api/adb/overview', requireAuth, async (req, res) => {
     try {
-      const overview = await getAdbOverview();
+      const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+      const overview = await getCachedOrFreshAdbOverview(forceFresh);
       res.json(overview);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inspect ADB.' });
@@ -4185,10 +4280,11 @@ async function startServer() {
   // ============================================================================
   // Wi-Fi Airwaves Scanner, LAN Device Discovery & Network Socket Listener
   // ============================================================================
-  app.get('/api/network-radar/overview', requireAuth, async (_req, res) => {
+  app.get('/api/network-radar/overview', requireAuth, async (req, res) => {
     try {
-      const overview = await getNetworkRadarOverview();
-      res.json({ ...overview, knownDevices: state.knownLanDevices });
+      const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+      const overview = await getCachedOrFreshNetworkRadar(forceFresh);
+      res.json(overview);
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to scan Wi-Fi and LAN devices.',
@@ -4409,6 +4505,633 @@ async function startServer() {
     res.json({ history: state.arenaBenchmarks });
   });
 
+  app.post('/api/local-ai/software/install', requireAuth, async (req, res) => {
+    const target = req.body?.target === 'lmstudio' ? 'lmstudio' : 'ollama';
+    const initialModel =
+      typeof req.body?.initialModel === 'string' && req.body.initialModel.trim()
+        ? req.body.initialModel.trim()
+        : 'qwen2.5-coder:14b';
+
+    const script =
+      target === 'ollama'
+        ? buildWindowsOllamaInstallerScript(initialModel)
+        : buildWindowsLmStudioInstallerScript();
+
+    if (process.platform === 'win32' && ALLOW_LOCAL_POWERSHELL) {
+      const evaluation = evaluateCommandPolicy(
+        target === 'ollama'
+          ? 'winget install --id Ollama.Ollama'
+          : 'winget install --id ElementLabs.LMStudio',
+        state.executionMode,
+        state.apps
+      );
+      const execRes = await executePowerShellCommand({
+        id: `ai-inst-${crypto.randomUUID().slice(0, 8)}`,
+        command: script,
+        cwd: WORKSPACE_ROOT,
+        workspaceRoot: WORKSPACE_ROOT,
+        evaluation,
+        actor: 'Local AI Studio',
+        allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+        timeoutMs: 300_000,
+      });
+      appendAudit({
+        id: `ai-inst-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        actor: 'Local AI Studio',
+        command:
+          target === 'ollama'
+            ? `Install Ollama & pull ${initialModel}`
+            : 'Install LM Studio & start loopback server (:1234)',
+        riskTier: 'elevated',
+        decision: 'approved-and-executed',
+        exitCode: execRes.exitCode,
+        durationMs: execRes.durationMs,
+        matchedAppName: target === 'ollama' ? 'Ollama' : 'LM Studio',
+        summary:
+          execRes.exitCode === 0
+            ? `Installed and started local ${target === 'ollama' ? 'Ollama (:11434)' : 'LM Studio (:1234)'}.`
+            : execRes.stderr || 'Installer exited with non-zero code.',
+      });
+      res.json({
+        ok: execRes.exitCode === 0,
+        executedOnHost: true,
+        target,
+        action: 'install' as const,
+        script,
+        message:
+          execRes.exitCode === 0
+            ? target === 'ollama'
+              ? `Installed Ollama, started loopback daemon on 127.0.0.1:11434, and pulled ${initialModel}.`
+              : 'Installed LM Studio and started local server on 127.0.0.1:1234.'
+            : execRes.stderr || 'Local AI software installer returned a non-zero exit code.',
+      });
+      return;
+    }
+
+    appendAudit({
+      id: `ai-inst-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Local AI Studio',
+      command:
+        target === 'ollama'
+          ? `Generate 1-Click Windows Ollama installer + pull ${initialModel}`
+          : 'Generate 1-Click Windows LM Studio installer + server starter',
+      riskTier: 'standard',
+      decision: 'executed',
+      exitCode: 0,
+      durationMs: 3,
+      matchedAppName: target === 'ollama' ? 'Ollama' : 'LM Studio',
+      summary: `Generated 1-Click PowerShell installer script for ${target === 'ollama' ? 'Ollama (:11434)' : 'LM Studio (:1234)'}.`,
+    });
+
+    res.json({
+      ok: true,
+      executedOnHost: false,
+      target,
+      action: 'install' as const,
+      script,
+      message:
+        target === 'ollama'
+          ? `Generated 1-Click Windows PowerShell installer for Ollama + starter model (${initialModel}). Click "Run in Workbench" or set ALLOW_LOCAL_POWERSHELL=true on your Windows PC for direct host execution.`
+          : 'Generated 1-Click Windows PowerShell installer for LM Studio & local server (:1234). Click "Run in Workbench" or set ALLOW_LOCAL_POWERSHELL=true on your Windows PC for direct host execution.',
+    });
+  });
+
+  app.post('/api/local-ai/software/start-server', requireAuth, async (req, res) => {
+    const target = req.body?.target === 'lmstudio' ? 'lmstudio' : 'ollama';
+    const ollamaConn = state.connections.find((c) => c.provider === 'ollama');
+    const lmConn = state.connections.find((c) => c.id === 'conn-lmstudio');
+    const out = await startLocalAiDaemon(
+      target,
+      ollamaConn?.baseUrl || 'http://127.0.0.1:11434',
+      lmConn?.baseUrl || 'http://127.0.0.1:1234'
+    );
+    appendAudit({
+      id: `ai-srv-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Local AI Studio',
+      command: target === 'ollama' ? 'ollama serve (127.0.0.1:11434)' : 'lms server start --port 1234',
+      riskTier: 'standard',
+      decision: 'executed',
+      exitCode: out.ok ? 0 : 1,
+      durationMs: 12,
+      matchedAppName: target === 'ollama' ? 'Ollama' : 'LM Studio',
+      summary: out.message,
+    });
+    res.json({
+      ...out,
+      target,
+      action: 'start-server' as const,
+    });
+  });
+
+  app.post('/api/local-ai/models/download', requireAuth, async (req, res) => {
+    const target = req.body?.target === 'lmstudio' ? 'lmstudio' : 'ollama';
+    const model = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+    const ollamaConn = state.connections.find((c) => c.provider === 'ollama');
+    const out = await downloadModelViaCli({
+      target,
+      model,
+      ollamaBaseUrl: ollamaConn?.baseUrl || 'http://127.0.0.1:11434',
+    });
+    appendAudit({
+      id: `ai-dl-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Local AI Studio',
+      command: target === 'ollama' ? `ollama pull ${model}` : `lms get ${model} --yes`,
+      riskTier: 'standard',
+      decision: 'executed',
+      exitCode: out.ok ? 0 : 1,
+      durationMs: 15,
+      matchedAppName: target === 'ollama' ? 'Ollama' : 'LM Studio',
+      summary: out.message,
+    });
+    res.json({
+      ...out,
+      target,
+      action: 'download-model' as const,
+    });
+  });
+
+  // HuggingFace GGUF Search, Streamed Downloader, Local GGUF Scanner & 1-Click Ollama Wrapper
+  app.get('/api/local-ai/hf/search', requireAuth, async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const category = typeof req.query.category === 'string' ? req.query.category.trim() : 'ALL';
+    const snap = await getCachedOrFreshResourceSnapshot(false).catch(() => null);
+    const firstGpuVramMb = snap?.gpu?.memoryTotalMb ?? 0;
+    const hostVramGb = firstGpuVramMb > 0 ? Number((firstGpuVramMb / 1024).toFixed(1)) : 12;
+    const hostRamGb = snap?.memory?.totalGb
+      ? Number(snap.memory.totalGb.toFixed(1))
+      : 16;
+
+    const result = await searchHuggingFaceGgufRepos({
+      query,
+      category,
+      hostVramGb,
+      hostRamGb,
+    });
+    res.json({
+      ...result,
+      hostVramGb,
+      hostRamGb,
+      localFiles: listLocalGgufFiles(WORKSPACE_ROOT),
+    });
+  });
+
+  app.get('/api/local-ai/hf/local-files', requireAuth, (_req, res) => {
+    res.json({
+      files: listLocalGgufFiles(WORKSPACE_ROOT),
+    });
+  });
+
+  app.post('/api/local-ai/hf/download-stream', requireAuth, async (req, res) => {
+    const repoId = typeof req.body?.repoId === 'string' ? req.body.repoId.trim() : '';
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+    const expectedBytes = Number(req.body?.expectedBytes || 0);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    req.on('close', () => abortController.abort());
+
+    const sendFrame = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    const out = await streamHuggingFaceGgufDownload({
+      repoId,
+      filename,
+      expectedBytes,
+      workspaceRoot: WORKSPACE_ROOT,
+      signal: abortController.signal,
+      onProgress: (frame) => sendFrame(frame),
+    });
+
+    appendAudit({
+      id: `hf-dl-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'AI Model Studio',
+      command: `hf-gguf-download ${repoId}/${filename}`,
+      riskTier: 'standard',
+      decision: 'executed',
+      exitCode: out.ok ? 0 : 1,
+      durationMs: 40,
+      matchedAppName: 'HuggingFace GGUF',
+      summary: out.message,
+    });
+
+    sendFrame({
+      done: true,
+      ok: out.ok,
+      message: out.message,
+      savedFile: out.savedFile,
+      localFiles: listLocalGgufFiles(WORKSPACE_ROOT),
+    });
+    if (!res.writableEnded) res.end();
+  });
+
+  app.post('/api/local-ai/hf/import-ollama', requireAuth, async (req, res) => {
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+    const modelName = typeof req.body?.modelName === 'string' ? req.body.modelName.trim() : '';
+    const systemPrompt =
+      typeof req.body?.systemPrompt === 'string' ? req.body.systemPrompt.trim() : undefined;
+    const numCtx = Number(req.body?.numCtx || 16384);
+    const temperature = Number(req.body?.temperature ?? 0.2);
+
+    const ollamaConn = state.connections.find((c) => c.provider === 'ollama');
+    const out = await registerLocalGgufInOllama({
+      filename,
+      modelName,
+      systemPrompt,
+      numCtx,
+      temperature,
+      workspaceRoot: WORKSPACE_ROOT,
+      ollamaBaseUrl: ollamaConn?.baseUrl || 'http://127.0.0.1:11434',
+    });
+
+    appendAudit({
+      id: `hf-reg-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'AI Model Studio',
+      command: `ollama create ${modelName} (from ${filename})`,
+      riskTier: 'standard',
+      decision: 'executed',
+      exitCode: out.ok ? 0 : 1,
+      durationMs: 25,
+      matchedAppName: 'Ollama',
+      summary: out.message,
+    });
+    refreshTelemetryTierNow('local-ai');
+    res.json(out);
+  });
+
+  // Deep RAG Knowledge Vault: Streamed Indexing with Progress + Cited Q&A Synthesis
+  app.post('/api/rag/index-stream', requireAuth, (req, res) => {
+    const folders = Array.isArray(req.body?.folders)
+      ? (req.body.folders as unknown[]).map((f) => String(f ?? '').trim())
+      : state.ragFolders;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendFrame = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    const built = buildWorkspaceRagIndex(WORKSPACE_ROOT, folders, (info) => {
+      const pct = Math.min(96, Math.max(5, Math.round((info.filesProcessed / 90) * 100)));
+      sendFrame({
+        status: `Indexing ${info.currentFile} (${info.chunksCreated} chunks)...`,
+        filesProcessed: info.filesProcessed,
+        chunksCreated: info.chunksCreated,
+        currentFile: info.currentFile,
+        pct,
+      });
+    });
+
+    ragChunksCache = built.chunks;
+    ragFileCount = built.fileCount;
+    ragLastIndexedAt = new Date().toISOString();
+    state.ragFolders = built.indexedFolders;
+    saveState(state);
+
+    sendFrame({
+      done: true,
+      pct: 100,
+      status: `Indexed ${ragFileCount} files (${ragChunksCache.length} line-numbered chunks)`,
+      ragStatus: {
+        indexedFolders: state.ragFolders,
+        fileCount: ragFileCount,
+        chunkCount: ragChunksCache.length,
+        lastIndexedAt: ragLastIndexedAt,
+        autoGroundWorkbench: state.ragAutoGround,
+      },
+    });
+    if (!res.writableEnded) res.end();
+  });
+
+  app.post('/api/rag/ask', requireAuth, async (req, res) => {
+    const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+    const mode = req.body?.mode === 'semantic' ? 'semantic' : 'keyword';
+    if (!question || question.length > 2000) {
+      res.status(400).json({ error: 'Question must be 1–2000 characters.' });
+      return;
+    }
+
+    if (ragChunksCache.length === 0) {
+      const built = buildWorkspaceRagIndex(WORKSPACE_ROOT, state.ragFolders);
+      ragChunksCache = built.chunks;
+      ragFileCount = built.fileCount;
+      ragLastIndexedAt = new Date().toISOString();
+    }
+
+    const topMatches =
+      mode === 'semantic'
+        ? (
+            await searchRagSemanticWithOllama(
+              ragChunksCache,
+              question,
+              state.connections.find((c) => c.provider === 'ollama')?.baseUrl ||
+                'http://127.0.0.1:11434',
+              5
+            )
+          ).matches
+        : searchRagChunks(ragChunksCache, question, 5);
+
+    const citations = topMatches.map((m) => ({
+      chunkId: m.id,
+      relativePath: m.relativePath,
+      startLine: m.startLine ?? 1,
+      endLine: m.endLine ?? 25,
+      score: m.score,
+      excerpt: m.excerpt,
+    }));
+
+    const contextBlock = citations
+      .map(
+        (c, i) =>
+          `[Source ${i + 1}: ${c.relativePath}:L${c.startLine}-L${c.endLine}]\n${c.excerpt}`
+      )
+      .join('\n\n');
+
+    const started = Date.now();
+    const primaryConn =
+      state.connections.find((c) => c.id === 'conn-gemini' && c.enabled) ??
+      state.connections.find((c) => c.enabled) ??
+      state.connections[0];
+    const primaryModel =
+      primaryConn?.defaultModel || primaryConn?.models[0] || GEMINI_MODEL;
+
+    try {
+      if (!primaryConn) throw new Error('No AI connection configured');
+      const aiRes = await invokeAiWithFailover({
+        primaryConnection: primaryConn,
+        primaryModel,
+        allConnections: state.connections,
+        failoverConnectionIds: state.settings.ai.failoverConnectionIds,
+        reasoningPreset: state.settings.ai.reasoningPreset,
+        systemInstruction:
+          'You are MoneyDeck Knowledge Vault Analyst. Answer the user question using ONLY the provided workspace source chunks. Always cite sources inline using [relativePath:Lstart-Lend]. Keep the explanation technical, concise, and actionable.',
+        userContent: `Workspace Sources:\n${contextBlock || '(No matching files)'}\n\nQuestion: ${question}`,
+      });
+
+      const responsePayload: RagCitedQaResponse = {
+        answer: aiRes.reply.answer || buildGroundedRagFallbackAnswer(question, citations),
+        citations,
+        modelUsed: aiRes.modelUsed,
+        connectionName: aiRes.connectionUsed.name,
+        latencyMs: aiRes.latencyMs,
+        proposedCommand: aiRes.reply.proposedCommand || null,
+      };
+      res.json(responsePayload);
+    } catch {
+      const fallback: RagCitedQaResponse = {
+        answer: buildGroundedRagFallbackAnswer(question, citations),
+        citations,
+        modelUsed: 'local-rag-synthesizer',
+        connectionName: 'MoneyDeck Knowledge Vault',
+        latencyMs: Date.now() - started,
+        proposedCommand: null,
+      };
+      res.json(fallback);
+    }
+  });
+
+  // Autonomous Agent Workflows with Live PowerShell Tool-Use Loop
+  app.post('/api/agents/autonomous/run', requireAuth, async (req, res) => {
+    const goal = typeof req.body?.goal === 'string' ? req.body.goal.trim() : '';
+    const agentId = typeof req.body?.agentId === 'string' ? req.body.agentId.trim() : '';
+    const approveMutating = req.body?.approveMutating === true;
+
+    if (!goal || goal.length > 2000) {
+      res.status(400).json({ error: 'Autonomous workflow goal must be 1–2000 characters.' });
+      return;
+    }
+
+    const agent = state.agents.find((a) => a.id === agentId) ?? state.agents[0];
+    const plannedSequence = buildAutonomousToolSequence(goal);
+    const steps: AutonomousAgentStep[] = [];
+    let proposedMutatingCommand: string | null = null;
+    let pausedForApproval = false;
+    const loopStartedAt = Date.now();
+
+    if (ragChunksCache.length === 0) {
+      const built = buildWorkspaceRagIndex(WORKSPACE_ROOT, state.ragFolders);
+      ragChunksCache = built.chunks;
+      ragFileCount = built.fileCount;
+      ragLastIndexedAt = new Date().toISOString();
+    }
+
+    for (let idx = 0; idx < plannedSequence.length; idx++) {
+      const item = plannedSequence[idx];
+      const stepStarted = Date.now();
+
+      if (item.tool === 'search_workspace_rag') {
+        const hits = searchRagChunks(ragChunksCache, item.toolInput, 3);
+        const obs =
+          hits.length > 0
+            ? hits
+                .map(
+                  (h) =>
+                    `[${h.relativePath}:L${h.startLine ?? 1}-L${h.endLine ?? 20}] (score ${h.score}): ${h.excerpt
+                      .replace(/\s+/g, ' ')
+                      .slice(0, 160)}`
+                )
+                .join('\n')
+            : 'No matching workspace files found in RAG index.';
+        steps.push({
+          stepNumber: idx + 1,
+          totalSteps: plannedSequence.length,
+          timestamp: new Date().toISOString(),
+          thought: item.thought,
+          tool: item.tool,
+          toolInput: item.toolInput,
+          riskTier: 'read-only',
+          requiresApproval: false,
+          executedAutomatically: true,
+          observation: obs,
+          durationMs: Date.now() - stepStarted,
+          status: 'completed',
+        });
+        continue;
+      }
+
+      // Evaluate command policy for PowerShell tool calls
+      const evaluation = evaluateCommandPolicy(
+        item.toolInput,
+        state.executionMode,
+        state.apps,
+        {
+          customDenylist: state.settings.customDenylist,
+          customAllowlist: state.settings.customAllowlist,
+        }
+      );
+
+      const isReadOnlySafe =
+        item.tool === 'run_readonly_powershell' &&
+        evaluation.riskTier === 'read-only' &&
+        evaluation.decision !== 'block';
+
+      if (isReadOnlySafe || approveMutating) {
+        const execOut = await executePowerShellCommand({
+          id: `auto-step-${idx + 1}-${crypto.randomUUID().slice(0, 6)}`,
+          command: item.toolInput,
+          cwd: WORKSPACE_ROOT,
+          workspaceRoot: WORKSPACE_ROOT,
+          evaluation,
+          actor: agent?.name || 'Autonomous Agent',
+          allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+          timeoutMs: Math.min(15, state.settings.commandTimeoutSec) * 1000,
+        });
+        const combinedOut = (execOut.stdout || execOut.stderr || '(Command completed with empty output)').trim();
+        steps.push({
+          stepNumber: idx + 1,
+          totalSteps: plannedSequence.length,
+          timestamp: new Date().toISOString(),
+          thought: item.thought,
+          tool: item.tool,
+          toolInput: item.toolInput,
+          riskTier: evaluation.riskTier,
+          requiresApproval: false,
+          executedAutomatically: true,
+          observation: combinedOut.slice(0, 700),
+          durationMs: execOut.durationMs,
+          status: 'completed',
+        });
+      } else {
+        proposedMutatingCommand = item.toolInput;
+        pausedForApproval = true;
+        steps.push({
+          stepNumber: idx + 1,
+          totalSteps: plannedSequence.length,
+          timestamp: new Date().toISOString(),
+          thought: item.thought,
+          tool: 'propose_mutating_command',
+          toolInput: item.toolInput,
+          riskTier: evaluation.riskTier,
+          requiresApproval: true,
+          executedAutomatically: false,
+          observation: `Paused by Zero-Trust Policy Gate (${evaluation.riskTier.toUpperCase()}): Operator approval required before executing "${item.toolInput}".`,
+          durationMs: Date.now() - stepStarted,
+          status: 'paused-for-approval',
+        });
+        break;
+      }
+    }
+
+    // Final synthesis across all observations
+    const obsSummary = steps
+      .map(
+        (s) =>
+          `Step ${s.stepNumber} [${s.tool}: ${s.toolInput}]\nObservation:\n${s.observation}`
+      )
+      .join('\n\n');
+
+    let finalReport = '';
+    let modelUsed = 'local-react-engine';
+    let connectionName = 'MoneyDeck Autonomous Engine';
+
+    const autoConn =
+      state.connections.find((c) => c.id === agent?.preferredConnectionId && c.enabled) ??
+      state.connections.find((c) => c.id === 'conn-gemini' && c.enabled) ??
+      state.connections.find((c) => c.enabled) ??
+      state.connections[0];
+    const autoModel =
+      agent?.preferredModel || autoConn?.defaultModel || autoConn?.models[0] || GEMINI_MODEL;
+
+    try {
+      if (!autoConn) throw new Error('No AI connection configured');
+      const aiRes = await invokeAiWithFailover({
+        primaryConnection: autoConn,
+        primaryModel: autoModel,
+        allConnections: state.connections,
+        failoverConnectionIds: state.settings.ai.failoverConnectionIds,
+        reasoningPreset: state.settings.ai.reasoningPreset,
+        systemInstruction: `${agent?.systemPrompt || 'You are an autonomous Windows SysOps agent.'}\nSynthesize a clear operational report from the executed tool-use steps and observations.`,
+        userContent: `Goal: ${goal}\n\nExecuted Tool Steps:\n${obsSummary}`,
+      });
+      finalReport = aiRes.reply.answer;
+      modelUsed = aiRes.modelUsed;
+      connectionName = aiRes.connectionUsed.name;
+      if (!proposedMutatingCommand && aiRes.reply.proposedCommand) {
+        proposedMutatingCommand = aiRes.reply.proposedCommand;
+      }
+    } catch {
+      finalReport = [
+        `### Autonomous Diagnostic Report — ${agent?.name || 'Agent'}`,
+        `**Goal:** ${goal}`,
+        '',
+        ...steps.map(
+          (s) =>
+            `- **Step ${s.stepNumber} (${s.tool})**: \`${s.toolInput}\`\n  ${s.observation
+              .split('\n')
+              .slice(0, 4)
+              .join(' · ')}`
+        ),
+        '',
+        pausedForApproval
+          ? `**Action Required:** Review and approve the proposed command \`${proposedMutatingCommand}\` to complete remediation.`
+          : '**Status:** All read-only diagnostic probes completed cleanly.',
+      ].join('\n');
+    }
+
+    const totalDurationMs = Date.now() - loopStartedAt;
+    appendAudit({
+      id: `auto-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: agent?.name || 'Autonomous Agent',
+      command: `[Autonomous Loop ${steps.length} steps] ${goal.slice(0, 68)}`,
+      riskTier: pausedForApproval ? 'elevated' : 'read-only',
+      decision: 'agent-query',
+      exitCode: 0,
+      durationMs: totalDurationMs,
+      matchedAppName: 'Autonomous Agent Hub',
+      summary: `Executed ${steps.length} autonomous tool-use step(s) for goal "${goal.slice(0, 60)}".`,
+    });
+
+    state.traces = appendAgentTrace(state.traces, {
+      id: `tr-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      kind: 'pipeline',
+      agentName: agent?.name || 'Autonomous Agent',
+      connectionName,
+      modelUsed,
+      promptPreview: `[Autonomous Loop] ${goal.slice(0, 90)}`,
+      ragHits: steps.filter((s) => s.tool === 'search_workspace_rag').length,
+      failoverTriggered: false,
+      latencyMs: totalDurationMs,
+      estTokens: Math.max(120, Math.round(finalReport.length / 4)),
+      proposedCommand: proposedMutatingCommand,
+      status: 'ok',
+    });
+    saveState(state);
+
+    res.json({
+      goal,
+      agentId: agent?.id || 'agent-architect',
+      agentName: agent?.name || 'Code Architect',
+      modelUsed,
+      connectionName,
+      steps,
+      finalReport,
+      proposedMutatingCommand,
+      pausedForApproval,
+      totalDurationMs,
+    });
+  });
+
   // [5] Agent Hub: MCP Probe & SSE Multi-Agent Pipeline Streaming
   app.post('/api/mcp/:id/probe', requireAuth, async (req, res) => {
     const srv = state.mcpServers.find((s) => s.id === req.params.id);
@@ -4551,11 +5274,13 @@ async function startServer() {
       matchedAppName: 'Process Manager',
       summary: result.message,
     });
+    void refreshTelemetryTierNow('resources');
     res.status(result.ok ? 200 : 400).json(result);
   });
 
-  app.get('/api/ops/docker/stats', requireAuth, async (_req, res) => {
-    const result = await getDockerStats();
+  app.get('/api/ops/docker/stats', requireAuth, async (req, res) => {
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const result = await getCachedOrFreshDockerStats(forceFresh);
     res.json(result);
   });
 
@@ -4940,6 +5665,255 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="moneydeck-redacted-logs.txt"');
     res.send(parts.join('\n'));
+  });
+
+  // Windows System Suite (Updates/Drivers, Tweaker, Registry Backup/Maintenance, Gaming Optimizer) & PC/RDP Hardening
+  app.get('/api/win-suite/env', requireAuth, async (_req, res) => {
+    const env = await probeWindowsSuiteEnvironment();
+    res.json({ env });
+  });
+
+  app.get('/api/win-suite/updates', requireAuth, async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q : '';
+    const result = await scanDriversAndSoftwareUpdates(query);
+    res.json(result);
+  });
+
+  app.post('/api/win-suite/updates/upgrade', requireAuth, async (req, res) => {
+    const packageId = typeof req.body?.packageId === 'string' ? req.body.packageId.trim() : '';
+    const result = await runWingetUpgradePackage(packageId, ALLOW_LOCAL_POWERSHELL);
+    appendAudit({
+      id: `wg-upd-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Software & Driver Center',
+      command: `winget upgrade --id ${packageId}`,
+      riskTier: 'elevated',
+      decision: result.ok ? 'approved-and-executed' : 'blocked',
+      exitCode: result.ok ? 0 : 1,
+      durationMs: 1,
+      matchedAppName: 'Windows Package & Driver Center',
+      summary: result.message.slice(0, 140),
+    });
+    res.status(result.ok || !result.executedOnHost ? 200 : 400).json(result);
+  });
+
+  app.get('/api/win-suite/tweaks', requireAuth, async (_req, res) => {
+    const env = await probeWindowsSuiteEnvironment();
+    res.json({ env, tweaks: getCuratedWindowsTweaksCatalog() });
+  });
+
+  app.post('/api/win-suite/tweaks/apply', requireAuth, async (req, res) => {
+    const tweakId = typeof req.body?.tweakId === 'string' ? req.body.tweakId : '';
+    const action = req.body?.action === 'undo' ? 'undo' : 'apply';
+    const createRestorePoint = req.body?.createRestorePoint === true;
+    try {
+      const result = await applyWindowsTweak({
+        tweakId,
+        action,
+        logsDir: LOGS_DIR,
+        allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+        createRestorePoint,
+      });
+      appendAudit({
+        id: `tweak-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        actor: 'Windows Tweaker',
+        command: `[Tweak ${action}] ${tweakId}`,
+        riskTier: 'elevated',
+        decision: result.ok ? 'approved-and-executed' : 'blocked',
+        exitCode: result.ok ? 0 : 1,
+        durationMs: 1,
+        matchedAppName: 'Windows Registry & Tweaker',
+        summary: result.message.slice(0, 140),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Tweak failed.' });
+    }
+  });
+
+  app.get('/api/win-suite/registry/backups', requireAuth, (_req, res) => {
+    res.json({ snapshots: listRegistryBackups(LOGS_DIR) });
+  });
+
+  app.post('/api/win-suite/registry/backups', requireAuth, async (req, res) => {
+    const label = typeof req.body?.label === 'string' ? req.body.label : 'Manual Registry Snapshot';
+    const hives = Array.isArray(req.body?.hives) ? (req.body.hives as string[]) : ['HKCU', 'HKLM'];
+    const createRestorePoint = req.body?.createRestorePoint === true;
+    const snapshot = await createRegistryBackupSnapshot({
+      logsDir: LOGS_DIR,
+      label,
+      trigger: 'manual',
+      hives,
+      createRestorePoint,
+      allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+    });
+    appendAudit({
+      id: `regbak-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Registry Vault',
+      command: `[Reg Backup] ${snapshot.hives.join(',')} (${snapshot.id})`,
+      riskTier: 'standard',
+      decision: 'executed',
+      exitCode: 0,
+      durationMs: 1,
+      matchedAppName: 'Windows Registry & Tweaker',
+      summary: `Captured registry snapshot "${snapshot.label}"`,
+    });
+    res.status(201).json({ snapshot });
+  });
+
+  app.post('/api/win-suite/registry/restore', requireAuth, async (req, res) => {
+    const snapshotId = typeof req.body?.snapshotId === 'string' ? req.body.snapshotId : '';
+    const result = await restoreRegistryBackupSnapshot({
+      logsDir: LOGS_DIR,
+      snapshotId,
+      allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+    });
+    appendAudit({
+      id: `regres-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Registry Vault',
+      command: `[Reg Restore] ${snapshotId}`,
+      riskTier: 'elevated',
+      decision: result.ok ? 'approved-and-executed' : 'blocked',
+      exitCode: result.ok ? 0 : 1,
+      durationMs: 1,
+      matchedAppName: 'Windows Registry & Tweaker',
+      summary: result.message.slice(0, 140),
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get('/api/win-suite/registry/audit', requireAuth, async (_req, res) => {
+    const result = await scanRegistryAndCacheHygiene();
+    res.json(result);
+  });
+
+  app.post('/api/win-suite/registry/clean', requireAuth, async (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title : 'Registry Item';
+    const cleanScript = typeof req.body?.cleanScript === 'string' ? req.body.cleanScript : '';
+    const createRestorePoint = req.body?.createRestorePoint === true;
+    const result = await cleanRegistryAuditItem({
+      logsDir: LOGS_DIR,
+      title,
+      cleanScript,
+      allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+      createRestorePoint,
+    });
+    appendAudit({
+      id: `regcln-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Registry Maintenance',
+      command: `[Safe Clean] ${title}`,
+      riskTier: 'elevated',
+      decision: result.ok ? 'approved-and-executed' : 'blocked',
+      exitCode: result.ok ? 0 : 1,
+      durationMs: 1,
+      matchedAppName: 'Windows Registry & Tweaker',
+      summary: result.message.slice(0, 140),
+    });
+    res.json(result);
+  });
+
+  app.get('/api/win-suite/gaming', requireAuth, async (_req, res) => {
+    const overview = await getGamingOptimizerOverview();
+    res.json(overview);
+  });
+
+  app.post('/api/win-suite/gaming/apply', requireAuth, async (req, res) => {
+    const mode = req.body?.mode as 'fps' | 'visuals' | 'default' | undefined;
+    const settingId = typeof req.body?.settingId === 'string' ? req.body.settingId : undefined;
+    const targetMode = req.body?.targetMode as 'fps' | 'visuals' | 'default' | undefined;
+    const createRestorePoint = req.body?.createRestorePoint === true;
+    try {
+      const result = await applyGamingPresetOrSetting({
+        mode,
+        settingId,
+        targetMode,
+        logsDir: LOGS_DIR,
+        allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+        createRestorePoint,
+      });
+      appendAudit({
+        id: `game-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        actor: 'Gaming Optimizer',
+        command: `[Gaming ${targetMode || mode || 'fps'}] ${settingId || 'Full Profile'}`,
+        riskTier: 'elevated',
+        decision: result.ok ? 'approved-and-executed' : 'blocked',
+        exitCode: result.ok ? 0 : 1,
+        durationMs: 1,
+        matchedAppName: 'Gaming & GPU Optimizer',
+        summary: result.message.slice(0, 140),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gaming apply failed.' });
+    }
+  });
+
+  app.get('/api/win-suite/gaming/nip', requireAuth, (req, res) => {
+    const mode = req.query.mode === 'visuals' ? 'visuals' : req.query.mode === 'default' ? 'default' : 'fps';
+    const xml = buildNvidiaProfileInspectorXml(mode);
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="moneydeck-${mode}.nip"`);
+    res.send(xml);
+  });
+
+  app.get('/api/security/hardening', requireAuth, async (_req, res) => {
+    const posture = await inspectPcHardeningPosture();
+    res.json(posture);
+  });
+
+  app.post('/api/security/hardening', requireAuth, async (req, res) => {
+    const port = Number(req.body?.port ?? 3389);
+    const result = await applyPcHardeningChanges({
+      logsDir: LOGS_DIR,
+      allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+      rdpEnabled: Boolean(req.body?.rdpEnabled),
+      nlaRequired: req.body?.nlaRequired !== false,
+      port: Number.isInteger(port) ? port : 3389,
+      syncFirewall: req.body?.syncFirewall !== false,
+      disableSmbv1: Boolean(req.body?.disableSmbv1),
+      disableLlmnr: Boolean(req.body?.disableLlmnr),
+      enableDefenderRealtime: req.body?.enableDefenderRealtime !== false,
+      enableAsrRuleIds: Array.isArray(req.body?.enableAsrRuleIds)
+        ? (req.body.enableAsrRuleIds as string[])
+        : [],
+      createRestorePoint: req.body?.createRestorePoint === true,
+    });
+    appendAudit({
+      id: `harden-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'PC & RDP Hardening',
+      command: `[Hardening] RDP=${Boolean(req.body?.rdpEnabled)} NLA=${req.body?.nlaRequired !== false} Port=${port}`,
+      riskTier: 'elevated',
+      decision: result.ok ? 'approved-and-executed' : 'blocked',
+      exitCode: result.ok ? 0 : 1,
+      durationMs: 1,
+      matchedAppName: 'Network & Firewall',
+      summary: result.message.slice(0, 140),
+    });
+    res.json(result);
+  });
+
+  app.post('/api/security/rdp/logoff', requireAuth, async (req, res) => {
+    const sessionId = Number(req.body?.sessionId);
+    const result = await disconnectRdpSession(sessionId, ALLOW_LOCAL_POWERSHELL);
+    appendAudit({
+      id: `rdp-off-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'RDP Session Manager',
+      command: `logoff ${sessionId}`,
+      riskTier: 'elevated',
+      decision: result.ok ? 'approved-and-executed' : 'blocked',
+      exitCode: result.ok ? 0 : 1,
+      durationMs: 1,
+      matchedAppName: 'Network & Firewall',
+      summary: result.message.slice(0, 140),
+    });
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   // Audit log

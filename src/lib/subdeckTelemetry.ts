@@ -26,6 +26,10 @@ export type SubdeckCanvasMode =
   | 'adb-bridge'
   | 'net-throughput'
   | 'audit-chain'
+  | 'win-updates'
+  | 'win-tweaker'
+  | 'win-registry'
+  | 'win-gaming'
   | 'runtime-pulse';
 
 export interface SubdeckMetricBar {
@@ -627,6 +631,145 @@ export function buildSubdeckVisualModel(input: SubdeckTelemetryInput): SubdeckVi
         cells: [...auditCells, ...appCells],
         footerLeft: `LEDGER: ${auditEntries.length} BLOCKS`,
         footerRight: `${blockedAudit} BLOCKED · ${modeShort}`,
+      };
+    }
+
+    case 'win-updates': {
+      const diskPct = clampPct(primaryDisk?.usedPct ?? 0);
+      const coreCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => {
+        if (i < cores.length) {
+          const u = clampPct(cores[i].usagePct);
+          return {
+            level: u >= 75 ? 'hot' : u >= 35 ? 'warm' : 'ok',
+            tooltip: `Driver/WinGet Probe Thread C${cores[i].core}: ${u}%`,
+          };
+        }
+        return { level: 'dim', tooltip: `WinGet / WUA Catalog Slot #${i + 1}` };
+      });
+      const sourceCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => ({
+        level: i < 8 ? 'ok' : 'idle',
+        tooltip: i < 8 ? 'WinGet / winget.run v2 / WUA COM active channel' : 'Standby mirror slot',
+      }));
+
+      return {
+        canvasMode: 'win-updates',
+        gaugePct: policyScore,
+        gaugeLabel: 'UPDATE SYNC',
+        bars: [
+          { label: 'HOST CPU', value: `${cpuPct}%`, pct: cpuPct },
+          { label: 'HOST RAM', value: `${ramPct}%`, pct: ramPct },
+          { label: 'OS VOLUME', value: primaryDisk ? `${diskPct}%` : '—', pct: diskPct },
+          { label: 'SOURCES', value: 'WINGET+WUA', pct: 100 },
+        ],
+        matrixTitle: `DRIVERS & PACKAGES (${coreCount} CORES)`,
+        matrixRightTag: 'WINGET.RUN',
+        cells: [...coreCells, ...sourceCells],
+        footerLeft: `HOST: ${maskedHost}`,
+        footerRight: `${cpuPct}% CPU · WUA + WINGET`,
+      };
+    }
+
+    case 'win-tweaker': {
+      const diskPct = clampPct(primaryDisk?.usedPct ?? 0);
+      const policySlots = Math.round((policyScore / 100) * 16);
+      const guardrailCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => ({
+        level: i < policySlots ? 'ok' : 'idle',
+        tooltip: i < policySlots ? `Win10/11 Tweak Safety Slot #${i + 1}` : 'Safety margin',
+      }));
+      const coreCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => {
+        if (i < cores.length) {
+          const u = clampPct(cores[i].usagePct);
+          return {
+            level: u >= 75 ? 'hot' : u >= 35 ? 'warm' : 'dim',
+            tooltip: `OS Service Core C${cores[i].core}: ${u}%`,
+          };
+        }
+        return { level: 'idle', tooltip: `Telemetry Policy Slot #${i + 1}` };
+      });
+
+      return {
+        canvasMode: 'win-tweaker',
+        gaugePct: policyScore,
+        gaugeLabel: 'TWEAK GUARD',
+        bars: [
+          { label: 'POLICY GATE', value: modeShort, pct: policyScore },
+          { label: 'REG SNAPSHOT', value: 'AUTO .REG', pct: 100 },
+          { label: 'HOST CPU', value: `${cpuPct}%`, pct: cpuPct },
+          { label: 'OS VOLUME', value: primaryDisk ? `${diskPct}%` : '—', pct: diskPct },
+        ],
+        matrixTitle: `OS TWEAKER MATRIX (${modeShort})`,
+        matrixRightTag: '1-CLICK UNDO',
+        cells: [...guardrailCells, ...coreCells],
+        footerLeft: `HOST: ${maskedHost}`,
+        footerRight: `AUTO .REG · ${modeShort}`,
+      };
+    }
+
+    case 'win-registry': {
+      const diskPct = clampPct(primaryDisk?.usedPct ?? 0);
+      const freeDiskPct = clampPct(100 - diskPct);
+      const hiveCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => ({
+        level: i < 12 ? (i < 4 ? 'hot' : 'ok') : 'dim',
+        tooltip: i < 4 ? 'Protected Root Hive (HKLM/HKCU)' : 'Reversible Backup Vault Slot',
+      }));
+      const diskSlots = Math.round((freeDiskPct / 100) * 16);
+      const vaultCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => ({
+        level: i < diskSlots ? 'ok' : 'warm',
+        tooltip: primaryDisk ? `Snapshot Storage Headroom (${primaryDisk.freeGb.toFixed(1)} GB free)` : 'Backup Vault Ready',
+      }));
+
+      return {
+        canvasMode: 'win-registry',
+        gaugePct: primaryDisk ? freeDiskPct : 100,
+        gaugeLabel: 'VAULT READY',
+        bars: [
+          { label: 'VAULT FREE', value: primaryDisk ? `${primaryDisk.freeGb.toFixed(1)} GB` : 'READY', pct: primaryDisk ? freeDiskPct : 100 },
+          { label: 'POLICY GATE', value: modeShort, pct: policyScore },
+          { label: 'CLSID GUARD', value: 'PROTECTED', pct: 100 },
+          { label: 'HOST RAM', value: `${ramPct}%`, pct: ramPct },
+        ],
+        matrixTitle: `REGISTRY VAULT & .REG (${auditEntries.length} EVT)`,
+        matrixRightTag: 'RESTORE SAFE',
+        cells: [...hiveCells, ...vaultCells],
+        footerLeft: `HOST: ${maskedHost}`,
+        footerRight: primaryDisk ? `${primaryDisk.freeGb.toFixed(1)} GB FREE` : 'HIVES LOCKED',
+      };
+    }
+
+    case 'win-gaming': {
+      const gpuPct = clampPct(resourceSnap?.gpu?.utilizationPct ?? 0);
+      const gpuLabel = resourceSnap?.gpu?.available ? `${gpuPct}%` : 'HOST';
+      const coreCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => {
+        if (i < cores.length) {
+          const u = clampPct(cores[i].usagePct);
+          return {
+            level: u >= 75 ? 'hot' : u >= 35 ? 'warm' : 'ok',
+            tooltip: `Game Thread Core C${cores[i].core}: ${u}%`,
+          };
+        }
+        return { level: 'idle', tooltip: `MMCSS Scheduler Slot #${i + 1}` };
+      });
+      const latencySlots = Math.max(4, Math.round(((100 - ramPct) / 100) * 16));
+      const frameCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => ({
+        level: i < latencySlots ? 'ok' : 'warm',
+        tooltip: i < latencySlots ? 'DWM / HAGS Low-Latency Frame Headroom' : 'System Memory Pressure',
+      }));
+
+      return {
+        canvasMode: 'win-gaming',
+        gaugePct: clampPct(100 - Math.round((cpuPct + ramPct) / 2)),
+        gaugeLabel: 'FPS HEADROOM',
+        bars: [
+          { label: 'CPU LOAD', value: `${cpuPct}%`, pct: cpuPct },
+          { label: 'HOST RAM', value: `${ramPct}%`, pct: ramPct },
+          { label: 'GPU ENGINE', value: gpuLabel, pct: resourceSnap?.gpu?.available ? gpuPct : 50 },
+          { label: 'SCHEDULER', value: 'HAGS+MMCSS', pct: 100 },
+        ],
+        matrixTitle: `FPS & GPU PIPELINE (${coreCount} CORES)`,
+        matrixRightTag: 'NV + AMD',
+        cells: [...coreCells, ...frameCells],
+        footerLeft: `HOST: ${maskedHost}`,
+        footerRight: `${cpuPct}% CPU · ${ramPct}% RAM`,
       };
     }
 

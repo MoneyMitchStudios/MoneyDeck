@@ -457,31 +457,95 @@
   accent-color: #FF8A00 !important;
 }
 
-/* Terminal scrollbars */
+/* ============================================================================
+   GLOBAL & CONTAINER SCROLLBARS (Matches Money Dark HUD & Paper White Themes)
+   ============================================================================ */
+html {
+  color-scheme: light;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(2, 132, 199, 0.42) #E2E8F0;
+}
+
+html.dark {
+  color-scheme: dark;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 138, 0, 0.45) #0A0806;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(2, 132, 199, 0.36) transparent;
+}
+
+.dark * {
+  scrollbar-color: rgba(255, 138, 0, 0.38) transparent;
+}
+
+*::-webkit-scrollbar,
 .console-scroll::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track,
+.console-scroll::-webkit-scrollbar-track {
+  background: #E2E8F0;
+  border-left: 1px solid rgba(203, 213, 225, 0.7);
+}
+
+.dark *::-webkit-scrollbar-track,
+.dark .console-scroll::-webkit-scrollbar-track {
+  background: #080706;
+  border-left: 1px solid rgba(44, 31, 18, 0.75);
 }
 
 .console-scroll::-webkit-scrollbar-track {
   background: transparent;
+  border-left: none;
 }
 
+*::-webkit-scrollbar-thumb,
 .console-scroll::-webkit-scrollbar-thumb {
-  background: rgba(2, 132, 199, 0.28);
-  border-radius: 0;
+  background: rgba(2, 132, 199, 0.34);
+  border-radius: 1px;
+  border: 1px solid rgba(2, 132, 199, 0.22);
 }
 
+*::-webkit-scrollbar-thumb:hover,
 .console-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(2, 132, 199, 0.52);
+  background: rgba(2, 132, 199, 0.62);
 }
 
+*::-webkit-scrollbar-thumb:active,
+.console-scroll::-webkit-scrollbar-thumb:active {
+  background: #0284C7;
+}
+
+.dark *::-webkit-scrollbar-thumb,
 .dark .console-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 138, 0, 0.3);
+  background: rgba(255, 138, 0, 0.36);
+  border-radius: 1px;
+  border: 1px solid rgba(255, 138, 0, 0.24);
 }
 
+.dark *::-webkit-scrollbar-thumb:hover,
 .dark .console-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 138, 0, 0.55);
+  background: rgba(255, 138, 0, 0.65);
+}
+
+.dark *::-webkit-scrollbar-thumb:active,
+.dark .console-scroll::-webkit-scrollbar-thumb:active {
+  background: #FF8A00;
+}
+
+*::-webkit-scrollbar-corner,
+.console-scroll::-webkit-scrollbar-corner {
+  background: #E2E8F0;
+}
+
+.dark *::-webkit-scrollbar-corner,
+.dark .console-scroll::-webkit-scrollbar-corner {
+  background: #080706;
 }
 
 @media (prefers-reduced-motion: reduce) {

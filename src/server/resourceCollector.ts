@@ -197,9 +197,10 @@ function getNetworkInterfacesSummary(): NetworkInterfaceSummary[] {
   return list.slice(0, 6);
 }
 
-// Stateful rolling telemetry cache to keep 1s polling lightweight
+// Stateful rolling telemetry cache to keep 1s polling sub-millisecond
 let lastCpuTicks: CpuTickSample[] | null = null;
 let lastNetSample: { rxBytes: number; txBytes: number; ts: number } | null = null;
+let lastNetBytes: { rxBytes: number; txBytes: number } = { rxBytes: 0, txBytes: 0 };
 
 let slowCache: {
   ts: number;
@@ -207,6 +208,8 @@ let slowCache: {
   disks: DiskVolumeTelemetry[];
   topProcesses: ProcessSnapshot[];
 } | null = null;
+
+let slowRefreshInFlight = false;
 
 async function safeExec(file: string, args: string[], timeoutMs = 2500): Promise<string | null> {
   try {
@@ -363,7 +366,7 @@ async function collectTopProcesses(): Promise<ProcessSnapshot[]> {
       '$cores = [math]::Max(1, [Environment]::ProcessorCount);',
       '$perf = @{};',
       'try { Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -gt 0 } | ForEach-Object { $perf[[int]$_.IDProcess] = [math]::Round(($_.PercentProcessorTime / $cores), 1) } } catch {}',
-      'Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 6 | ForEach-Object { $c = if ($perf.ContainsKey($_.Id)) { [double]$perf[$_.Id] } else { 0 }; [PSCustomObject]@{ pid = $_.Id; name = $_.ProcessName; cpuPct = [math]::Min(100, $c); memoryMb = [math]::Round($_.WorkingSet64 / 1MB, 1) } } | ConvertTo-Json -Compress',
+      'Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 12 | ForEach-Object { $c = if ($perf.ContainsKey($_.Id)) { [double]$perf[$_.Id] } else { 0 }; [PSCustomObject]@{ pid = $_.Id; name = $_.ProcessName; cpuPct = [math]::Min(100, $c); memoryMb = [math]::Round($_.WorkingSet64 / 1MB, 1) } } | ConvertTo-Json -Compress',
     ].join(' ');
     const out = await safeExec(psBin, ['-NoProfile', '-NonInteractive', '-Command', psScript], 3200);
     if (out && out.trim()) {
@@ -385,7 +388,7 @@ async function collectTopProcesses(): Promise<ProcessSnapshot[]> {
 
   const psOut = await safeExec('ps', ['-eo', 'pid,pcpu,rss,comm', '--sort=-rss']);
   if (!psOut) return [];
-  const lines = psOut.trim().split('\n').slice(1, 7);
+  const lines = psOut.trim().split('\n').slice(1, 13);
   const procs: ProcessSnapshot[] = [];
   for (const line of lines) {
     const parts = line.trim().split(/\s+/);
@@ -436,26 +439,67 @@ async function collectNetworkBytes(): Promise<{ rxBytes: number; txBytes: number
   return { rxBytes: 0, txBytes: 0 };
 }
 
-export async function collectResourceSnapshot(workspaceRoot: string): Promise<ResourceSnapshot> {
+async function refreshSlowCache(workspaceRoot: string): Promise<void> {
+  if (slowRefreshInFlight) return;
+  slowRefreshInFlight = true;
+  try {
+    const [gpu, disks, topProcesses, winNet] = await Promise.all([
+      collectGpuTelemetry(),
+      collectDiskTelemetry(workspaceRoot),
+      collectTopProcesses(),
+      process.platform === 'win32' ? collectNetworkBytes() : Promise.resolve(null),
+    ]);
+    if (winNet) {
+      lastNetBytes = winNet;
+    }
+    slowCache = { ts: Date.now(), gpu, disks, topProcesses };
+  } finally {
+    slowRefreshInFlight = false;
+  }
+}
+
+export async function collectResourceSnapshot(
+  workspaceRoot: string,
+  options?: { forceFreshSlow?: boolean }
+): Promise<ResourceSnapshot> {
   const now = Date.now();
   const currTicks = captureCpuTicks();
   const cpuUsage = calculateCpuUsageFromTicks(lastCpuTicks, currTicks);
   lastCpuTicks = currTicks;
 
-  const netBytes = await collectNetworkBytes();
-  const currNet = { ...netBytes, ts: now };
+  if (process.platform === 'linux') {
+    lastNetBytes = await collectNetworkBytes();
+  } else if (!slowCache) {
+    lastNetBytes = await collectNetworkBytes();
+  }
+
+  const currNet = { ...lastNetBytes, ts: now };
   const netRates = calculateNetworkRates(lastNetSample, currNet);
   lastNetSample = currNet;
 
-  // Refresh slower probes (GPU, disks, process list) at most every 2.5 seconds
-  if (!slowCache || now - slowCache.ts > 2500) {
-    const [gpu, disks, topProcesses] = await Promise.all([
-      collectGpuTelemetry(),
-      collectDiskTelemetry(workspaceRoot),
-      collectTopProcesses(),
-    ]);
-    slowCache = { ts: now, gpu, disks, topProcesses };
+  if (!slowCache || options?.forceFreshSlow) {
+    await refreshSlowCache(workspaceRoot);
+  } else if (now - slowCache.ts > 1500) {
+    // Non-blocking background refresh so fast ticks never stall
+    void refreshSlowCache(workspaceRoot);
   }
+
+  const activeSlow = slowCache ?? {
+    ts: now,
+    gpu: {
+      available: false,
+      source: 'none' as const,
+      name: 'No Physical GPU Detected',
+      utilizationPct: 0,
+      memoryUsedMb: 0,
+      memoryTotalMb: 0,
+      memoryUsedPct: 0,
+      temperatureC: null,
+      powerWatts: null,
+    },
+    disks: [],
+    topProcesses: [],
+  };
 
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
@@ -487,15 +531,16 @@ export async function collectResourceSnapshot(workspaceRoot: string): Promise<Re
       processRssMb: Math.round(memUsage.rss / (1024 * 1024)),
       processHeapUsedMb: Math.round(memUsage.heapUsed / (1024 * 1024)),
     },
-    gpu: slowCache.gpu,
-    disks: slowCache.disks,
+    gpu: activeSlow.gpu,
+    disks: activeSlow.disks,
     network: {
       rxBytesPerSec: netRates.rxBytesPerSec,
       txBytesPerSec: netRates.txBytesPerSec,
-      totalRxMb: Number((netBytes.rxBytes / (1024 * 1024)).toFixed(1)),
-      totalTxMb: Number((netBytes.txBytes / (1024 * 1024)).toFixed(1)),
+      totalRxMb: Number((lastNetBytes.rxBytes / (1024 * 1024)).toFixed(1)),
+      totalTxMb: Number((lastNetBytes.txBytes / (1024 * 1024)).toFixed(1)),
       interfaces: getNetworkInterfacesSummary(),
     },
-    topProcesses: slowCache.topProcesses,
+    topProcesses: activeSlow.topProcesses,
   };
 }
+

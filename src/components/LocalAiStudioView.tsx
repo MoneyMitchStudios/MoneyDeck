@@ -5,35 +5,50 @@ import {
   Cpu,
   Download,
   Flame,
+  Globe,
+  HardDrive,
+  History,
   Layers,
+  Package,
   Play,
   Plus,
+  Power,
   RefreshCw,
+  Search,
   Send,
   Sliders,
+  Terminal,
   Trash2,
-  Zap,
   X,
-  History,
+  Zap,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useToast } from '../lib/ToastContext';
+import { useTelemetryStore } from '../lib/TelemetryContext';
+import { InlineProgressBar, useTransferProgress } from '../lib/TransferProgressContext';
+import { ApiConnectionsPanel } from './ApiConnectionsPanel';
 import type {
   ApiConnectionConfig,
   ArenaBenchmarkRecord,
   ArenaModelResult,
+  HuggingFaceGgufFile,
+  HuggingFaceGgufRepo,
+  LocalAiModelCatalogItem,
+  LocalAiSoftwareActionResult,
+  LocalGgufFileEntry,
   LocalRuntimeOverview,
 } from '../types/moneydeck';
 
 interface LocalAiStudioViewProps {
   token: string;
   connections: ApiConnectionConfig[];
+  onConnectionsUpdated?: (connections: ApiConnectionConfig[]) => void;
   onSendCommandToWorkbench: (command: string, label?: string) => void;
   onRefreshAudit: () => void;
 }
 
-type StudioTab = 'runtime' | 'arena' | 'modelfile';
+type StudioTab = 'runtime' | 'huggingface' | 'providers' | 'arena' | 'modelfile';
 
 const ARENA_PRESETS = [
   'Write a read-only PowerShell command to list the top 5 processes by memory usage and explain each column.',
@@ -41,39 +56,183 @@ const ARENA_PRESETS = [
   'How should I size Ollama num_ctx and GPU layers for a 16 GB VRAM Windows workstation running qwen2.5-coder:14b?',
 ];
 
+const FALLBACK_CATALOG: LocalAiModelCatalogItem[] = [
+  {
+    id: 'cat-qwen25-coder-14b',
+    title: 'Qwen 2.5 Coder 14B',
+    ollamaTag: 'qwen2.5-coder:14b',
+    lmStudioKey: 'Qwen/Qwen2.5-Coder-14B-Instruct-GGUF',
+    parameterSize: '14B',
+    quantization: 'Q4_K_M',
+    approxDiskGb: 9.0,
+    approxVramGb: 10.6,
+    category: 'Coding & PowerShell',
+    description:
+      'Flagship local PowerShell, TypeScript, and Windows scripting model for 12–16 GB VRAM GPUs.',
+  },
+  {
+    id: 'cat-qwen25-coder-7b',
+    title: 'Qwen 2.5 Coder 7B',
+    ollamaTag: 'qwen2.5-coder:7b',
+    lmStudioKey: 'Qwen/Qwen2.5-Coder-7B-Instruct-GGUF',
+    parameterSize: '7B',
+    quantization: 'Q4_K_M',
+    approxDiskGb: 4.7,
+    approxVramGb: 5.8,
+    category: 'Coding & PowerShell',
+    description: 'Fast local coding and command synthesis model sized for 6–8 GB VRAM GPUs.',
+  },
+  {
+    id: 'cat-deepseek-r1-14b',
+    title: 'DeepSeek R1 Distill 14B',
+    ollamaTag: 'deepseek-r1:14b',
+    lmStudioKey: 'lmstudio-community/DeepSeek-R1-Distill-Qwen-14B-GGUF',
+    parameterSize: '14B',
+    quantization: 'Q4_K_M',
+    approxDiskGb: 9.0,
+    approxVramGb: 10.8,
+    category: 'Reasoning & SysOps',
+    description:
+      'Chain-of-thought reasoning specialist for root-cause Windows diagnostics, Logcat triage, and security audits.',
+  },
+  {
+    id: 'cat-llama32-3b',
+    title: 'Llama 3.2 3B Instruct',
+    ollamaTag: 'llama3.2:latest',
+    lmStudioKey: 'lmstudio-community/Llama-3.2-3B-Instruct-GGUF',
+    parameterSize: '3B',
+    quantization: 'Q4_K_M',
+    approxDiskGb: 2.0,
+    approxVramGb: 2.8,
+    category: 'Fast Lightweight',
+    description:
+      'Ultra-low-latency general assistant that runs at high tokens/sec even on modest GPUs or CPU-only PCs.',
+  },
+  {
+    id: 'cat-phi4-14b',
+    title: 'Microsoft Phi-4 14B',
+    ollamaTag: 'phi4:14b',
+    lmStudioKey: 'lmstudio-community/phi-4-GGUF',
+    parameterSize: '14B',
+    quantization: 'Q4_K_M',
+    approxDiskGb: 9.1,
+    approxVramGb: 10.9,
+    category: 'Reasoning & SysOps',
+    description:
+      'Dense reasoning, structured JSON output, and Windows engineering knowledge from Microsoft Research.',
+  },
+  {
+    id: 'cat-gemma3-12b',
+    title: 'Google Gemma 3 12B',
+    ollamaTag: 'gemma3:12b',
+    lmStudioKey: 'lmstudio-community/gemma-3-12b-it-GGUF',
+    parameterSize: '12B',
+    quantization: 'Q4_K_M',
+    approxDiskGb: 8.1,
+    approxVramGb: 9.6,
+    category: 'Vision & Multimodal',
+    description:
+      'Multimodal local weights with strong instruction following, long context, and technical summarization.',
+  },
+];
+
 function formatBytesGb(bytes: number): string {
   if (!bytes || bytes <= 0) return '0.0 GB';
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
   if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function vramFitBadge(fit: HuggingFaceGgufFile['vramFit']) {
+  if (fit === 'fits-vram') {
+    return {
+      label: 'FITS IN VRAM',
+      cls: 'border-[#3FB950]/60 bg-[#3FB950]/10 text-[#1E6F3C] dark:text-[#3FB950]',
+    };
+  }
+  if (fit === 'partial-offload') {
+    return {
+      label: 'PARTIAL OFFLOAD',
+      cls: 'border-[#D29922]/60 bg-[#D29922]/10 text-[#B45309] dark:text-[#D29922]',
+    };
+  }
+  return {
+    label: 'CPU ONLY',
+    cls: 'border-[#F85149]/60 bg-[#F85149]/10 text-[#B91C1C] dark:text-[#F85149]',
+  };
 }
 
 export function LocalAiStudioView({
   token,
   connections,
+  onConnectionsUpdated,
   onSendCommandToWorkbench,
   onRefreshAudit,
 }: LocalAiStudioViewProps) {
-  const { mUrl } = usePrivacy();
+  const { mUrl, mPath } = usePrivacy();
   const { pushToast } = useToast();
+  const telemetry = useTelemetryStore();
+  const transfer = useTransferProgress();
 
   const [activeTab, setActiveTab] = useState<StudioTab>('runtime');
 
-  // Local runtime state
-  const [runtime, setRuntime] = useState<LocalRuntimeOverview | null>(null);
+  // Local runtime state — pre-hydrated from background telemetry store
+  const [runtime, setRuntime] = useState<LocalRuntimeOverview | null>(
+    () => telemetry.localAiRuntime
+  );
   const [loadingRuntime, setLoadingRuntime] = useState(false);
   const [pullName, setPullName] = useState('qwen2.5-coder:14b');
   const [pullProgress, setPullProgress] = useState<{
     model: string;
     status: string;
     pct: number;
+    completed?: number;
+    total?: number;
+    speedBps?: number;
+    etaSec?: number;
   } | null>(null);
   const pullAbortRef = React.useRef<AbortController | null>(null);
   const [lmModelInput, setLmModelInput] = useState('');
   const [busyModel, setBusyModel] = useState<string | null>(null);
   const [confirmDeleteModel, setConfirmDeleteModel] = useState<string | null>(null);
   const [runtimeNotice, setRuntimeNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Software installer / service starter / CLI download state
+  const [softwareBusy, setSoftwareBusy] = useState<string | null>(null);
+  const [softwareProgressTask, setSoftwareProgressTask] = useState<{
+    label: string;
+    subtitle: string;
+    pct: number;
+  } | null>(null);
+  const [softwareActionResult, setSoftwareActionResult] =
+    useState<LocalAiSoftwareActionResult | null>(null);
+  const [catalogCategoryFilter, setCatalogCategoryFilter] = useState<string>('ALL');
+
+  // HuggingFace GGUF Downloader state
+  const [hfQuery, setHfQuery] = useState('');
+  const [hfCategoryFilter, setHfCategoryFilter] = useState<string>('ALL');
+  const [hfRepos, setHfRepos] = useState<HuggingFaceGgufRepo[]>([]);
+  const [hfVramTotalGb, setHfVramTotalGb] = useState<number>(16);
+  const [hfSource, setHfSource] = useState<'huggingface-live' | 'curated-registry'>('curated-registry');
+  const [loadingHf, setLoadingHf] = useState(false);
+  const [localGgufFiles, setLocalGgufFiles] = useState<LocalGgufFileEntry[]>([]);
+  const [localGgufFolder] = useState<string>('models/gguf');
+  const [hfDownloadState, setHfDownloadState] = useState<{
+    repoId: string;
+    fileName: string;
+    status: string;
+    pct: number;
+    completed: number;
+    total: number;
+    speedBps: number;
+    etaSec: number | null;
+  } | null>(null);
+  const hfAbortRef = React.useRef<AbortController | null>(null);
+  const [importingGgufFile, setImportingGgufFile] = useState<string | null>(null);
 
   // Arena state
   const enabledConns = useMemo(
@@ -115,6 +274,14 @@ export function LocalAiStudioView({
   const [mfResult, setMfResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const detectedGpuVramGb = useMemo(() => {
+    const vramMb = telemetry.latestResource?.gpu?.memoryTotalMb ?? 0;
+    if (vramMb > 0) {
+      return Math.round((vramMb / 1024) * 10) / 10;
+    }
+    return 16;
+  }, [telemetry.latestResource]);
+
   useEffect(() => {
     if (arenaTargets.length === 0 && defaultTargets.length > 0) {
       setArenaTargets(defaultTargets);
@@ -145,35 +312,251 @@ export function LocalAiStudioView({
     }
   }, [token]);
 
-  useEffect(() => {
-    loadRuntime();
-    loadArenaHistory();
-  }, [loadRuntime, loadArenaHistory]);
+  const loadHfData = useCallback(
+    async (queryText = '') => {
+      setLoadingHf(true);
+      try {
+        const [searchRes, localRes] = await Promise.all([
+          api.searchHuggingFaceGguf(token, queryText, 'ALL'),
+          api.getLocalGgufFiles(token),
+        ]);
+        setHfRepos(searchRes.repos);
+        setHfVramTotalGb(searchRes.hostVramGb || detectedGpuVramGb);
+        setHfSource(searchRes.source);
+        setLocalGgufFiles(localRes.files);
+      } catch {
+        // Ignore transient search errors
+      } finally {
+        setLoadingHf(false);
+      }
+    },
+    [token, detectedGpuVramGb]
+  );
 
-  async function handleStreamPullModel() {
-    const trimmed = pullName.trim();
+  useEffect(() => {
+    if (telemetry.localAiRuntime) {
+      setRuntime(telemetry.localAiRuntime);
+    }
+  }, [telemetry.localAiRuntime]);
+
+  useEffect(() => {
+    if (!telemetry.localAiRuntime) {
+      loadRuntime();
+    }
+    loadArenaHistory();
+    loadHfData('');
+  }, [loadRuntime, loadArenaHistory, loadHfData, telemetry.localAiRuntime]);
+
+  async function handleInstallSoftware(target: 'ollama' | 'lmstudio') {
+    if (softwareBusy) return;
+    const taskId = `sw-install-${target}`;
+    const title = target === 'ollama' ? 'Installing Ollama Runtime' : 'Installing LM Studio';
+    setSoftwareBusy(`install:${target}`);
+    setSoftwareProgressTask({
+      label: title,
+      subtitle: 'Running Windows Winget / setup script...',
+      pct: 35,
+    });
+    setRuntimeNotice(null);
+    transfer.startTask({
+      id: taskId,
+      category: 'software-install',
+      title,
+      subtitle: 'Preparing local Windows setup script...',
+      pct: 35,
+    });
+    try {
+      const res = await api.installLocalAiSoftware(token, {
+        target,
+        initialModel: pullName.trim() || 'qwen2.5-coder:14b',
+      });
+      setSoftwareActionResult(res);
+      setRuntimeNotice({ ok: res.ok, text: res.message });
+      transfer.completeTask(taskId, res.message);
+      pushToast(
+        res.executedOnHost
+          ? `Installed ${target === 'ollama' ? 'Ollama' : 'LM Studio'} on host`
+          : `Prepared 1-Click ${target === 'ollama' ? 'Ollama' : 'LM Studio'} installer script`,
+        res.ok ? 'success' : 'warning'
+      );
+      onRefreshAudit();
+      await loadRuntime();
+    } catch (err) {
+      const msg =
+        err instanceof ApiError ? err.message : `Failed to run ${target} installer action.`;
+      transfer.failTask(taskId, msg);
+      setRuntimeNotice({ ok: false, text: msg });
+    } finally {
+      setSoftwareBusy(null);
+      setSoftwareProgressTask(null);
+    }
+  }
+
+  async function handleStartServer(target: 'ollama' | 'lmstudio') {
+    if (softwareBusy) return;
+    const taskId = `sw-start-${target}`;
+    const title =
+      target === 'ollama'
+        ? 'Starting Ollama Loopback Daemon (:11434)'
+        : 'Starting LM Studio Server (:1234)';
+    setSoftwareBusy(`start:${target}`);
+    setSoftwareProgressTask({
+      label: title,
+      subtitle: 'Booting local inference listener...',
+      pct: 50,
+    });
+    setRuntimeNotice(null);
+    transfer.startTask({
+      id: taskId,
+      category: 'software-install',
+      title,
+      subtitle: 'Booting local inference listener...',
+      pct: 50,
+    });
+    try {
+      const res = await api.startLocalAiServer(token, target);
+      setSoftwareActionResult(res);
+      setRuntimeNotice({ ok: res.ok, text: res.message });
+      transfer.completeTask(taskId, res.message);
+      pushToast(res.message, res.ok ? 'success' : 'warning');
+      onRefreshAudit();
+      await loadRuntime();
+    } catch (err) {
+      const msg =
+        err instanceof ApiError ? err.message : `Failed to start local ${target} server.`;
+      transfer.failTask(taskId, msg);
+      setRuntimeNotice({ ok: false, text: msg });
+    } finally {
+      setSoftwareBusy(null);
+      setSoftwareProgressTask(null);
+    }
+  }
+
+  async function handleCatalogDownload(target: 'ollama' | 'lmstudio', modelTag: string) {
+    const trimmed = modelTag.trim();
+    if (!trimmed) return;
+
+    if (target === 'ollama' && runtime?.ollamaAvailable) {
+      setPullName(trimmed);
+      await handleStreamPullModelWithTag(trimmed);
+      return;
+    }
+
+    if (softwareBusy) return;
+    const taskId = `model-dl-${target}-${trimmed}`;
+    setSoftwareBusy(`dl:${target}:${trimmed}`);
+    setSoftwareProgressTask({
+      label: `Downloading ${trimmed}`,
+      subtitle: `Dispatching ${target.toUpperCase()} model download...`,
+      pct: 45,
+    });
+    setRuntimeNotice(null);
+    transfer.startTask({
+      id: taskId,
+      category: 'model-pull',
+      title: `Download ${trimmed} (${target.toUpperCase()})`,
+      subtitle: 'Preparing local CLI pull...',
+      pct: 45,
+    });
+    try {
+      const res = await api.downloadLocalAiModel(token, {
+        target,
+        model: trimmed,
+      });
+      setSoftwareActionResult(res);
+      setRuntimeNotice({ ok: res.ok, text: res.message });
+      transfer.completeTask(taskId, res.message);
+      pushToast(res.message, res.ok ? 'success' : 'warning');
+      onRefreshAudit();
+      await loadRuntime();
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : `Failed to download ${trimmed} via ${target}.`;
+      transfer.failTask(taskId, msg);
+      setRuntimeNotice({ ok: false, text: msg });
+    } finally {
+      setSoftwareBusy(null);
+      setSoftwareProgressTask(null);
+    }
+  }
+
+  async function handleStreamPullModelWithTag(tagToPull: string) {
+    const trimmed = tagToPull.trim();
     if (!trimmed || pullProgress) return;
     const controller = new AbortController();
     pullAbortRef.current = controller;
-    setPullProgress({ model: trimmed, status: 'Connecting to local Ollama daemon...', pct: 0 });
+    const taskId = `ollama-pull-${trimmed}`;
+    const startedAt = Date.now();
+    setPullProgress({
+      model: trimmed,
+      status: 'Connecting to local Ollama daemon...',
+      pct: 0,
+    });
     setRuntimeNotice(null);
+    transfer.startTask({
+      id: taskId,
+      category: 'model-pull',
+      title: `Ollama Pull: ${trimmed}`,
+      subtitle: 'Connecting to local Ollama daemon...',
+      pct: 0,
+      onCancel: () => handleCancelPull(),
+    });
     try {
       await api.streamOllamaPull(
         token,
         trimmed,
         {
           onProgress: (p) => {
+            const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
+            const completed = p.completed ?? 0;
+            const total = p.total ?? 0;
+            const speedBps = completed > 0 ? Math.round(completed / elapsedSec) : undefined;
+            const etaSec =
+              speedBps && total > completed
+                ? Math.max(1, Math.round((total - completed) / speedBps))
+                : undefined;
             setPullProgress({
               model: trimmed,
               status: p.status || 'Downloading...',
               pct: p.pct ?? 0,
+              completed,
+              total,
+              speedBps,
+              etaSec,
+            });
+            transfer.updateTask(taskId, {
+              subtitle: p.status || 'Downloading model layers...',
+              pct: p.pct ?? 0,
+              completedBytes: completed || undefined,
+              totalBytes: total || undefined,
+              speedBps,
+              etaSec,
             });
           },
           onDone: (d) => {
             setRuntimeNotice({ ok: d.ok, text: d.message });
-            if (d.ok) pushToast(`Pulled ${trimmed}`, 'success');
+            if (d.ok) {
+              transfer.completeTask(taskId, d.message);
+              pushToast(`Pulled ${trimmed}`, 'success');
+            } else {
+              transfer.failTask(taskId, d.message);
+            }
           },
-          onError: (msg) => {
+          onError: async (msg) => {
+            if (/unreachable|ECONNREFUSED|fetch failed/i.test(msg)) {
+              const cliRes = await api
+                .downloadLocalAiModel(token, { target: 'ollama', model: trimmed })
+                .catch(() => null);
+              if (cliRes) {
+                setSoftwareActionResult(cliRes);
+                setRuntimeNotice({ ok: cliRes.ok, text: cliRes.message });
+                transfer.completeTask(taskId, cliRes.message);
+                return;
+              }
+            }
+            transfer.failTask(taskId, msg);
             setRuntimeNotice({ ok: false, text: msg });
           },
         },
@@ -183,10 +566,9 @@ export function LocalAiStudioView({
       await loadRuntime();
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
-        setRuntimeNotice({
-          ok: false,
-          text: err instanceof ApiError ? err.message : 'Ollama pull stream failed.',
-        });
+        const msg = err instanceof ApiError ? err.message : 'Ollama pull stream failed.';
+        transfer.failTask(taskId, msg);
+        setRuntimeNotice({ ok: false, text: msg });
       }
     } finally {
       pullAbortRef.current = null;
@@ -194,11 +576,154 @@ export function LocalAiStudioView({
     }
   }
 
+  async function handleStreamPullModel() {
+    await handleStreamPullModelWithTag(pullName);
+  }
+
   function handleCancelPull() {
     pullAbortRef.current?.abort();
     pullAbortRef.current = null;
     setPullProgress(null);
     setRuntimeNotice({ ok: false, text: 'Model pull cancelled.' });
+  }
+
+  async function handleHfSearchSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    await loadHfData(hfQuery.trim());
+  }
+
+  async function handleStartHfDownload(repoId: string, file: HuggingFaceGgufFile) {
+    if (hfDownloadState) return;
+    const controller = new AbortController();
+    hfAbortRef.current = controller;
+    const taskId = `hf-gguf-${repoId}-${file.filename}`;
+    setHfDownloadState({
+      repoId,
+      fileName: file.filename,
+      status: 'Opening HTTPS stream to HuggingFace Hub...',
+      pct: 1,
+      completed: 0,
+      total: file.sizeBytes || Math.round(file.sizeGb * 1024 * 1024 * 1024),
+      speedBps: 0,
+      etaSec: null,
+    });
+    transfer.startTask({
+      id: taskId,
+      category: 'gguf-download',
+      title: `GGUF: ${file.filename}`,
+      subtitle: `${repoId} (${file.quantization})`,
+      pct: 1,
+      completedBytes: 0,
+      totalBytes: file.sizeBytes || Math.round(file.sizeGb * 1024 * 1024 * 1024),
+      onCancel: () => handleCancelHfDownload(taskId),
+    });
+
+    try {
+      const outcome = await api.streamHuggingFaceGgufDownload(
+        token,
+        {
+          repoId,
+          filename: file.filename,
+          expectedBytes: file.sizeBytes || Math.round(file.sizeGb * 1024 * 1024 * 1024),
+        },
+        (p) => {
+          if (p.done) return;
+          const pct = p.pct ?? 2;
+          const completed = p.downloadedBytes ?? 0;
+          const total = p.totalBytes ?? file.sizeBytes ?? 0;
+          const speedBps = p.speedBytesPerSec ?? 0;
+          const etaSec = p.etaSeconds ?? null;
+          const status = p.status || 'Streaming GGUF weights...';
+          setHfDownloadState({
+            repoId,
+            fileName: file.filename,
+            status,
+            pct,
+            completed,
+            total,
+            speedBps,
+            etaSec,
+          });
+          transfer.updateTask(taskId, {
+            subtitle: status,
+            pct,
+            completedBytes: completed,
+            totalBytes: total,
+            speedBps,
+            etaSec,
+          });
+        },
+        controller.signal
+      );
+
+      if (outcome.ok) {
+        transfer.completeTask(taskId, outcome.message);
+        pushToast(outcome.message, 'success');
+        if (outcome.localFiles) {
+          setLocalGgufFiles(outcome.localFiles);
+        } else {
+          const localRes = await api.getLocalGgufFiles(token);
+          setLocalGgufFiles(localRes.files);
+        }
+      } else {
+        transfer.failTask(taskId, outcome.message || 'GGUF download did not complete.');
+        pushToast(outcome.message || 'GGUF download did not complete.', 'warning');
+      }
+      onRefreshAudit();
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        const msg = err instanceof ApiError ? err.message : 'HuggingFace GGUF download failed.';
+        transfer.failTask(taskId, msg);
+        pushToast(msg, 'error');
+      }
+    } finally {
+      hfAbortRef.current = null;
+      setHfDownloadState(null);
+    }
+  }
+
+  function handleCancelHfDownload(taskId?: string) {
+    hfAbortRef.current?.abort();
+    hfAbortRef.current = null;
+    setHfDownloadState(null);
+    if (taskId) {
+      transfer.failTask(taskId, 'Cancelled by user');
+    }
+    pushToast('Cancelled HuggingFace GGUF download.', 'warning');
+  }
+
+  async function handleImportGgufToOllama(entry: LocalGgufFileEntry) {
+    if (importingGgufFile) return;
+    const baseTag = entry.filename
+      .replace(/\.gguf$/i, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-');
+    const modelName = `${baseTag}:local`;
+    const taskId = `import-gguf-${entry.filename}`;
+    setImportingGgufFile(entry.filename);
+    transfer.startTask({
+      id: taskId,
+      category: 'model-pull',
+      title: `Register GGUF in Ollama: ${modelName}`,
+      subtitle: `Building Modelfile from ${entry.relativePath}...`,
+      pct: 50,
+    });
+    try {
+      const res = await api.importLocalGgufToOllama(token, {
+        filename: entry.filename,
+        modelName,
+      });
+      transfer.completeTask(taskId, res.message);
+      pushToast(res.message, res.ok ? 'success' : 'warning');
+      onRefreshAudit();
+      await loadRuntime();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Unable to register GGUF in Ollama.';
+      transfer.failTask(taskId, msg);
+      pushToast(msg, 'error');
+    } finally {
+      setImportingGgufFile(null);
+    }
   }
 
   async function handleLmStudioAction(action: 'load' | 'unload', model?: string) {
@@ -246,19 +771,30 @@ export function LocalAiStudioView({
   async function handleRunArena(e: React.FormEvent) {
     e.preventDefault();
     if (!arenaPrompt.trim() || arenaTargets.length === 0 || runningArena) return;
+    const taskId = `arena-bench-${Date.now()}`;
     setRunningArena(true);
     setArenaError(null);
     setArenaResults([]);
+    transfer.startTask({
+      id: taskId,
+      category: 'benchmark-scan',
+      title: `Model Arena Benchmark (${arenaTargets.length} models)`,
+      subtitle: 'Evaluating side-by-side latency & token throughput...',
+      pct: 40,
+    });
     try {
       const res = await api.runModelArena(token, {
         prompt: arenaPrompt.trim(),
         targets: arenaTargets,
       });
       setArenaResults(res.results);
+      transfer.completeTask(taskId, `Benchmarked ${res.results.length} models.`);
       onRefreshAudit();
       await loadArenaHistory();
     } catch (err) {
-      setArenaError(err instanceof ApiError ? err.message : 'Model Arena run failed.');
+      const msg = err instanceof ApiError ? err.message : 'Model Arena run failed.';
+      transfer.failTask(taskId, msg);
+      setArenaError(msg);
     } finally {
       setRunningArena(false);
     }
@@ -315,6 +851,24 @@ export function LocalAiStudioView({
     setTimeout(() => setCopiedKey(null), 1600);
   }
 
+  const catalogItems = runtime?.catalogModels?.length
+    ? runtime.catalogModels
+    : FALLBACK_CATALOG;
+  const filteredCatalog = useMemo(() => {
+    if (catalogCategoryFilter === 'ALL') return catalogItems;
+    return catalogItems.filter((item) => item.category === catalogCategoryFilter);
+  }, [catalogCategoryFilter, catalogItems]);
+
+  const filteredHfRepos = useMemo(() => {
+    if (hfCategoryFilter === 'ALL') return hfRepos;
+    return hfRepos.filter((r) => r.category === hfCategoryFilter);
+  }, [hfRepos, hfCategoryFilter]);
+
+  const installedOllamaSet = useMemo(
+    () => new Set((runtime?.installedModels ?? []).map((m) => m.name.toLowerCase())),
+    [runtime?.installedModels]
+  );
+
   return (
     <div className="space-y-4 font-mono">
       {/* Sub-tab Switcher */}
@@ -327,9 +881,23 @@ export function LocalAiStudioView({
           {(
             [
               { id: 'runtime', label: 'Local Runtime & VRAM', icon: Cpu },
+              {
+                id: 'huggingface',
+                label: `HuggingFace GGUF Hub (${localGgufFiles.length} local)`,
+                icon: HardDrive,
+              },
+              {
+                id: 'providers',
+                label: `Providers & Routing (${connections.filter((c) => c.enabled).length}/${connections.length})`,
+                icon: Globe,
+              },
               { id: 'arena', label: 'Model Arena & Benchmark', icon: Flame },
               { id: 'modelfile', label: 'Modelfile Builder', icon: Sliders },
-            ] as Array<{ id: StudioTab; label: string; icon: React.ComponentType<{ className?: string }> }>
+            ] as Array<{
+              id: StudioTab;
+              label: string;
+              icon: React.ComponentType<{ className?: string }>;
+            }>
           ).map((tab) => {
             const Icon = tab.icon;
             return (
@@ -358,21 +926,40 @@ export function LocalAiStudioView({
           disabled={loadingRuntime}
           className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0D1115] text-[#111820] dark:text-[#E6EDF3] hover:border-[#3FB950] whitespace-nowrap"
         >
-          <RefreshCw className={`w-3 h-3 ${loadingRuntime ? 'animate-spin' : ''}`} aria-hidden="true" />
+          <RefreshCw
+            className={`w-3 h-3 ${loadingRuntime ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
           <span>Probe Local Runtimes</span>
         </button>
       </div>
 
+      {/* Inline progress bar for 1-Click software installer / server starter */}
+      {softwareProgressTask && (
+        <InlineProgressBar
+          title={softwareProgressTask.label}
+          subtitle={softwareProgressTask.subtitle}
+          pct={softwareProgressTask.pct}
+          status="running"
+        />
+      )}
+
       {/* TAB 1: LOCAL RUNTIME & VRAM */}
       {activeTab === 'runtime' && (
         <div className="space-y-4">
-          {/* Status Strip */}
+          {/* Status Strip + 1-Click Install / Start Server Controls */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane p-4 space-y-1.5">
+            {/* OLLAMA CARD */}
+            <div className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane p-4 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
-                  Ollama Daemon (Loopback)
-                </h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                    Ollama Daemon (Loopback)
+                  </h2>
+                  <span className="px-1.5 py-0.5 text-[10px] tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5]">
+                    {runtime?.ollamaInstalled ? 'CLI Detected' : 'Not Installed'}
+                  </span>
+                </div>
                 <span
                   className={`text-[11px] font-semibold ${
                     runtime?.ollamaAvailable
@@ -385,15 +972,72 @@ export function LocalAiStudioView({
               </div>
               <p className="text-[11px] text-[#475569] dark:text-[#8B98A5] tabular-nums">
                 Endpoint: {mUrl(runtime?.ollamaBaseUrl ?? 'http://127.0.0.1:11434')} ·{' '}
-                {runtime?.installedModels.length ?? 0} installed · {runtime?.runningModels.length ?? 0} in VRAM
+                {runtime?.installedModels.length ?? 0} installed ·{' '}
+                {runtime?.runningModels.length ?? 0} in VRAM
               </p>
+              {runtime?.ollamaBinaryPath && (
+                <p className="text-[10px] text-[#64748B] dark:text-[#8B98A5] truncate">
+                  Binary: <code>{mPath(runtime.ollamaBinaryPath)}</code>
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                <button
+                  type="button"
+                  disabled={Boolean(softwareBusy)}
+                  onClick={() => handleInstallSoftware('ollama')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45"
+                >
+                  <Package className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {softwareBusy === 'install:ollama'
+                      ? 'Installing Ollama...'
+                      : runtime?.ollamaInstalled
+                        ? 'Repair / Update Ollama'
+                        : '1-Click Install Ollama'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(softwareBusy) || Boolean(runtime?.ollamaAvailable)}
+                  onClick={() => handleStartServer('ollama')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] text-[#0369A1] dark:text-[#FF8A00] hover:bg-[#FF8A00]/10 disabled:opacity-45"
+                >
+                  <Power className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {softwareBusy === 'start:ollama'
+                      ? 'Starting...'
+                      : runtime?.ollamaAvailable
+                        ? 'Daemon Running'
+                        : 'Start Ollama Server'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSendCommandToWorkbench(
+                      'winget install --id Ollama.Ollama -e --accept-source-agreements --accept-package-agreements ; ollama serve',
+                      'Install & Start Ollama'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[10px] tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5] hover:border-[#3FB950]"
+                >
+                  <Terminal className="w-3 h-3" aria-hidden="true" />
+                  <span>Workbench CLI</span>
+                </button>
+              </div>
             </div>
 
+            {/* LM STUDIO CARD */}
             <div className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane p-4 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
-                  LM Studio Local Server
-                </h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                    LM Studio Local Server
+                  </h2>
+                  <span className="px-1.5 py-0.5 text-[10px] tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5]">
+                    {runtime?.lmStudioInstalled ? 'lms CLI Detected' : 'Not Installed'}
+                  </span>
+                </div>
                 <span
                   className={`text-[11px] font-semibold ${
                     runtime?.lmStudioAvailable
@@ -409,11 +1053,43 @@ export function LocalAiStudioView({
                 {runtime?.lmStudioModels.length ?? 0} loaded models
               </p>
               <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                <button
+                  type="button"
+                  disabled={Boolean(softwareBusy)}
+                  onClick={() => handleInstallSoftware('lmstudio')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45"
+                >
+                  <Package className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {softwareBusy === 'install:lmstudio'
+                      ? 'Installing LM Studio...'
+                      : runtime?.lmStudioInstalled
+                        ? 'Repair / Update LM Studio'
+                        : '1-Click Install LM Studio'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(softwareBusy) || Boolean(runtime?.lmStudioAvailable)}
+                  onClick={() => handleStartServer('lmstudio')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] text-[#0369A1] dark:text-[#FF8A00] hover:bg-[#FF8A00]/10 disabled:opacity-45"
+                >
+                  <Power className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    {softwareBusy === 'start:lmstudio'
+                      ? 'Starting...'
+                      : runtime?.lmStudioAvailable
+                        ? 'Server Running'
+                        : 'Start Server (:1234)'}
+                  </span>
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
                 <input
                   type="text"
                   value={lmModelInput}
                   onChange={(e) => setLmModelInput(e.target.value)}
-                  placeholder="Model key (optional for unload)"
+                  placeholder="Model key (e.g. qwen2.5-coder-7b-instruct)"
                   className="flex-1 min-w-[140px] tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B] px-2 py-1 text-[11px]"
                 />
                 <button
@@ -449,17 +1125,94 @@ export function LocalAiStudioView({
             </div>
           )}
 
+          {/* Actionable offline banner with direct install & start triggers */}
           {runtime?.note && (
-            <div className="px-4 py-3 text-xs tui-pane border border-[#D29922]/50 bg-[#FFFBEB] dark:bg-[#221A0B] text-[#92400E] dark:text-[#E6C574]">
-              {runtime.note}
+            <div className="px-4 py-3 text-xs tui-pane border border-[#D29922]/60 bg-[#FFFBEB] dark:bg-[#221A0B] text-[#92400E] dark:text-[#E6C574] flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 max-w-3xl">
+                <p className="font-semibold">Local AI Runtime Setup & Model Downloader Ready</p>
+                <p className="text-[11px] opacity-90">{runtime.note}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={Boolean(softwareBusy)}
+                  onClick={() => handleInstallSoftware('ollama')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Install Ollama + Starter Model</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(softwareBusy)}
+                  onClick={() => setActiveTab('huggingface')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold tui-pane border border-[#0284C7] dark:border-[#58A6FF] text-[#0369A1] dark:text-[#58A6FF] hover:bg-[#58A6FF]/15"
+                >
+                  <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Direct HuggingFace GGUF Downloader</span>
+                </button>
+              </div>
             </div>
+          )}
+
+          {/* Generated PowerShell Installer / CLI Script Drawer when returned */}
+          {softwareActionResult?.script && (
+            <section className="bg-white dark:bg-[#101418] border border-[#3FB950]/50 tui-pane overflow-hidden">
+              <div className="px-4 py-2 border-b border-[#CBD2D9] dark:border-[#263038] bg-[#EAECE8] dark:bg-[#161D24] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Terminal className="w-3.5 h-3.5 text-[#3FB950]" aria-hidden="true" />
+                  <h3 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                    1-Click Windows PowerShell Setup & Model Download Script (
+                    {softwareActionResult.target.toUpperCase()})
+                  </h3>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSendCommandToWorkbench(
+                        softwareActionResult.script,
+                        `${softwareActionResult.target.toUpperCase()} ${softwareActionResult.action}`
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white"
+                  >
+                    <Send className="w-3 h-3" aria-hidden="true" />
+                    <span>Run in Workbench</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => copyText('sw-script', softwareActionResult.script)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] tui-pane border border-[#CBD2D9] dark:border-[#263038]"
+                  >
+                    {copiedKey === 'sw-script' ? (
+                      <Check className="w-3 h-3 text-[#3FB950]" aria-hidden="true" />
+                    ) : (
+                      <Copy className="w-3 h-3" aria-hidden="true" />
+                    )}
+                    <span>{copiedKey === 'sw-script' ? 'Copied' : 'Copy Script'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSoftwareActionResult(null)}
+                    aria-label="Close installer script preview"
+                    className="p-1 text-[#64748B] hover:text-[#F85149]"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <pre className="p-3.5 bg-[#07090B] text-[#3FB950] text-[11px] max-h-56 overflow-auto console-scroll leading-relaxed whitespace-pre-wrap">
+                {softwareActionResult.script}
+              </pre>
+            </section>
           )}
 
           {/* Pull New Model Bar with Live SSE Progress */}
           <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
             <div className="px-4 py-2.5 border-b border-[#CBD2D9] dark:border-[#263038] bg-[#EAECE8] dark:bg-[#161D24] flex items-center justify-between gap-2">
               <h3 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
-                Pull Local Model into Ollama (Live SSE Stream)
+                Download / Pull Any Model Tag (Ollama Live SSE Stream or CLI)
               </h3>
               <span className="text-[11px] text-[#64748B] dark:text-[#8B98A5]">
                 Loopback-only SSRF protected
@@ -468,14 +1221,14 @@ export function LocalAiStudioView({
             <div className="p-4 space-y-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <label htmlFor="ollama-pull-input" className="sr-only">
-                  Ollama model tag to pull
+                  Model tag to download
                 </label>
                 <input
                   id="ollama-pull-input"
                   type="text"
                   value={pullName}
                   onChange={(e) => setPullName(e.target.value)}
-                  placeholder="e.g. qwen2.5-coder:14b, deepseek-r1:14b, llama3.2:latest"
+                  placeholder="e.g. qwen2.5-coder:14b, deepseek-r1:14b, llama3.2:latest, gemma3:12b"
                   className="flex-1 min-w-[220px] tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B] px-3 py-1.5 text-xs"
                 />
                 {pullProgress ? (
@@ -488,48 +1241,191 @@ export function LocalAiStudioView({
                     <span>Cancel Pull</span>
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    disabled={Boolean(busyModel) || !pullName.trim()}
-                    onClick={handleStreamPullModel}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45 whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Pull Model</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyModel) || Boolean(softwareBusy) || !pullName.trim()}
+                      onClick={handleStreamPullModel}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Download to Ollama</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyModel) || Boolean(softwareBusy) || !pullName.trim()}
+                      onClick={() => handleCatalogDownload('lmstudio', pullName)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] text-[#0369A1] dark:text-[#FF8A00] hover:bg-[#FF8A00]/10 disabled:opacity-45 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Download via LM Studio (lms)</span>
+                    </button>
+                  </>
                 )}
               </div>
               {pullProgress && (
-                <div className="space-y-1 text-[11px]">
-                  <div className="flex items-center justify-between text-[#111820] dark:text-[#E6EDF3]">
-                    <span>
-                      {pullProgress.model}: {pullProgress.status}
-                    </span>
-                    <span className="tabular-nums font-semibold">{pullProgress.pct}%</span>
-                  </div>
-                  <div className="h-2 bg-[#E2E8F0] dark:bg-[#1E262E] overflow-hidden">
-                    <div
-                      className="h-2 bg-[#0284C7] dark:bg-[#3FB950] transition-all"
-                      style={{ width: `${Math.max(4, pullProgress.pct)}%` }}
-                    />
-                  </div>
-                </div>
+                <InlineProgressBar
+                  title={`Pulling ${pullProgress.model}`}
+                  subtitle={pullProgress.status}
+                  pct={pullProgress.pct}
+                  completedBytes={pullProgress.completed}
+                  totalBytes={pullProgress.total}
+                  speedBps={pullProgress.speedBps}
+                  etaSec={pullProgress.etaSec}
+                  status="running"
+                  onCancel={handleCancelPull}
+                />
               )}
             </div>
             <div className="px-4 pb-3 flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="text-[#64748B] dark:text-[#8B98A5]">Popular:</span>
-              {['qwen2.5-coder:14b', 'deepseek-r1:14b', 'llama3.2:latest', 'phi4:14b', 'mistral:7b'].map(
-                (preset) => (
+              <span className="text-[#64748B] dark:text-[#8B98A5]">Quick tags:</span>
+              {[
+                'qwen2.5-coder:14b',
+                'qwen2.5-coder:7b',
+                'deepseek-r1:14b',
+                'llama3.2:latest',
+                'phi4:14b',
+                'gemma3:12b',
+                'mistral:7b',
+              ].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setPullName(preset)}
+                  className="px-2 py-0.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5] hover:border-[#3FB950] hover:text-[#3FB950]"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* 1-Click Local Model Hub & Weight Downloader Catalog */}
+          <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-[#CBD2D9] dark:border-[#263038] bg-[#EAECE8] dark:bg-[#161D24] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                  1-Click Local Model Catalog (Ollama & LM Studio GGUF Weights)
+                </h3>
+                <p className="text-[11px] text-[#475569] dark:text-[#8B98A5]">
+                  Curated coding, PowerShell, reasoning, and fast local weights with VRAM sizing. Click Download to pull directly or send to Workbench.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                {[
+                  'ALL',
+                  'Coding & PowerShell',
+                  'Reasoning & SysOps',
+                  'Fast Lightweight',
+                  'Vision & Multimodal',
+                ].map((cat) => (
                   <button
-                    key={preset}
+                    key={cat}
                     type="button"
-                    onClick={() => setPullName(preset)}
-                    className="px-2 py-0.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5] hover:border-[#3FB950] hover:text-[#3FB950]"
+                    onClick={() => setCatalogCategoryFilter(cat)}
+                    className={`px-2 py-0.5 tui-pane border transition-colors ${
+                      catalogCategoryFilter === cat
+                        ? 'border-[#111820] bg-[#111820] text-white dark:border-[#3FB950] dark:bg-[#161D24] dark:text-[#3FB950] font-semibold'
+                        : 'border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5]'
+                    }`}
                   >
-                    {preset}
+                    {cat}
                   </button>
-                )
-              )}
+                ))}
+              </div>
+            </div>
+
+            <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+              {filteredCatalog.map((item) => {
+                const isInstalled = installedOllamaSet.has(item.ollamaTag.toLowerCase());
+                const isDownloadingOllama =
+                  pullProgress?.model === item.ollamaTag ||
+                  softwareBusy === `dl:ollama:${item.ollamaTag}`;
+                const isDownloadingLms = softwareBusy === `dl:lmstudio:${item.lmStudioKey}`;
+                return (
+                  <article
+                    key={item.id}
+                    className="p-3.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0B0F13] flex flex-col justify-between gap-3"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h4 className="text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                              {item.title}
+                            </h4>
+                            <span className="px-1.5 py-0.5 text-[10px] tui-pane border border-[#0284C7]/40 text-[#0369A1] dark:border-[#FF8A00]/40 dark:text-[#FF8A00]">
+                              {item.parameterSize} · {item.quantization}
+                            </span>
+                            {isInstalled && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-semibold tui-pane border border-[#3FB950]/50 text-[#1E6F3C] dark:text-[#3FB950]">
+                                INSTALLED
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10px] text-[#64748B] dark:text-[#8B98A5] mt-0.5">
+                            {item.category} · Disk: ~{item.approxDiskGb.toFixed(1)} GB · Est. VRAM: ~
+                            {item.approxVramGb.toFixed(1)} GB
+                          </p>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-[#475569] dark:text-[#8B98A5] leading-relaxed">
+                        {item.description}
+                      </p>
+                      <div className="text-[10px] text-[#64748B] dark:text-[#8B98A5] flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span>
+                          Ollama: <code>{item.ollamaTag}</code>
+                        </span>
+                        <span>
+                          LM Studio: <code>{item.lmStudioKey}</code>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#CBD2D9]/60 dark:border-[#263038]">
+                      <button
+                        type="button"
+                        disabled={Boolean(pullProgress) || Boolean(softwareBusy)}
+                        onClick={() => handleCatalogDownload('ollama', item.ollamaTag)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45"
+                      >
+                        <Download className="w-3 h-3" aria-hidden="true" />
+                        <span>
+                          {isDownloadingOllama
+                            ? 'Downloading...'
+                            : isInstalled
+                              ? 'Update in Ollama'
+                              : 'Download (Ollama)'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(softwareBusy)}
+                        onClick={() => handleCatalogDownload('lmstudio', item.lmStudioKey)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] text-[#0369A1] dark:text-[#FF8A00] hover:bg-[#FF8A00]/10 disabled:opacity-45"
+                      >
+                        <Download className="w-3 h-3" aria-hidden="true" />
+                        <span>
+                          {isDownloadingLms ? 'Downloading...' : 'Download (LM Studio)'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSendCommandToWorkbench(
+                            `ollama pull ${item.ollamaTag}`,
+                            `Pull ${item.ollamaTag}`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[10px] tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5] hover:border-[#3FB950]"
+                      >
+                        <Terminal className="w-3 h-3" aria-hidden="true" />
+                        <span>CLI</span>
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           </section>
 
@@ -560,8 +1456,8 @@ export function LocalAiStudioView({
                           {rm.name}
                         </p>
                         <p className="text-[11px] text-[#475569] dark:text-[#8B98A5] tabular-nums mt-0.5">
-                          VRAM: {formatBytesGb(rm.sizeVramBytes)} / Total: {formatBytesGb(rm.sizeBytes)} ·{' '}
-                          {rm.processorSummary}
+                          VRAM: {formatBytesGb(rm.sizeVramBytes)} / Total:{' '}
+                          {formatBytesGb(rm.sizeBytes)} · {rm.processorSummary}
                         </p>
                       </div>
                       <button
@@ -602,18 +1498,25 @@ export function LocalAiStudioView({
                 <tbody className="divide-y divide-[#CBD2D9] dark:divide-[#263038]">
                   {!runtime || runtime.installedModels.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-6 px-4 text-center text-[#64748B] dark:text-[#8B98A5]">
-                        No installed Ollama models detected on loopback yet.
+                      <td
+                        colSpan={4}
+                        className="py-6 px-4 text-center text-[#64748B] dark:text-[#8B98A5]"
+                      >
+                        No installed Ollama models detected on loopback yet. Pick any model from the 1-Click Local Model Catalog above to download it.
                       </td>
                     </tr>
                   ) : (
                     runtime.installedModels.map((m) => (
-                      <tr key={m.name} className="hover:bg-[#F8FAFC] dark:hover:bg-[#161D24]/60">
+                      <tr
+                        key={m.name}
+                        className="hover:bg-[#F8FAFC] dark:hover:bg-[#161D24]/60"
+                      >
                         <td className="py-2.5 px-4 font-semibold text-[#111820] dark:text-[#E6EDF3]">
                           {m.name}
                         </td>
                         <td className="py-2.5 px-3 text-[11px] text-[#475569] dark:text-[#8B98A5]">
-                          {[m.family, m.parameterSize, m.quantization].filter(Boolean).join(' · ') || '—'}
+                          {[m.family, m.parameterSize, m.quantization].filter(Boolean).join(' · ') ||
+                            '—'}
                         </td>
                         <td className="py-2.5 px-3 text-[11px] tabular-nums text-[#475569] dark:text-[#8B98A5]">
                           <span>{formatBytesGb(m.sizeBytes)}</span>
@@ -663,7 +1566,298 @@ export function LocalAiStudioView({
         </div>
       )}
 
-      {/* TAB 2: MODEL ARENA & BENCHMARK */}
+      {/* TAB 2: DIRECT HUGGINGFACE GGUF SEARCH & STREAMED DOWNLOADER */}
+      {activeTab === 'huggingface' && (
+        <div className="space-y-4">
+          <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-[#CBD2D9] dark:border-[#263038] bg-[#EAECE8] dark:bg-[#161D24] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                  Direct HuggingFace GGUF Weight Search &amp; Streamed Downloader
+                </h2>
+                <p className="text-[11px] text-[#475569] dark:text-[#8B98A5]">
+                  Search GGUF quantizations (`Q4_K_M`, `Q5_K_M`, `Q8_0`), verify VRAM fit against your detected{' '}
+                  <strong className="text-[#1E6F3C] dark:text-[#3FB950]">{hfVramTotalGb} GB GPU VRAM</strong>, and stream weights directly into{' '}
+                  <code>{mPath(localGgufFolder)}</code>.
+                </p>
+              </div>
+              <span className="px-2 py-0.5 text-[10px] font-semibold tui-pane border border-[#3FB950]/50 text-[#1E6F3C] dark:text-[#3FB950]">
+                {hfSource === 'huggingface-live' ? 'HF LIVE + CURATED' : 'CURATED GGUF CATALOG'}
+              </span>
+            </div>
+
+            <div className="p-4 space-y-3">
+              <form onSubmit={handleHfSearchSubmit} className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search
+                    className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 top-1/2 -translate-y-1/2"
+                    aria-hidden="true"
+                  />
+                  <label htmlFor="hf-gguf-search-input" className="sr-only">
+                    Search HuggingFace GGUF models
+                  </label>
+                  <input
+                    id="hf-gguf-search-input"
+                    type="text"
+                    value={hfQuery}
+                    onChange={(e) => setHfQuery(e.target.value)}
+                    placeholder="Search HuggingFace GGUF repos (e.g. Qwen2.5-Coder, DeepSeek-R1, Llama-3.2, Phi-4, Gemma-3)..."
+                    className="w-full tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B] pl-8 pr-3 py-1.5 text-xs"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={loadingHf}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45"
+                >
+                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{loadingHf ? 'Searching HF Hub...' : 'Search HuggingFace GGUF'}</span>
+                </button>
+              </form>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1">
+                  {[
+                    'ALL',
+                    'Coding & PowerShell',
+                    'Reasoning & SysOps',
+                    'Fast Lightweight',
+                    'Vision & Multimodal',
+                  ].map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setHfCategoryFilter(cat)}
+                      className={`px-2 py-0.5 tui-pane border transition-colors ${
+                        hfCategoryFilter === cat
+                          ? 'border-[#111820] bg-[#111820] text-white dark:border-[#3FB950] dark:bg-[#161D24] dark:text-[#3FB950] font-semibold'
+                          : 'border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5]'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[10px] text-[#64748B] dark:text-[#8B98A5]">
+                  Showing {filteredHfRepos.length} GGUF repositories
+                </span>
+              </div>
+
+              {hfDownloadState && (
+                <InlineProgressBar
+                  title={`Downloading ${hfDownloadState.fileName}`}
+                  subtitle={`${hfDownloadState.repoId} · ${hfDownloadState.status}`}
+                  pct={hfDownloadState.pct}
+                  completedBytes={hfDownloadState.completed}
+                  totalBytes={hfDownloadState.total}
+                  speedBps={hfDownloadState.speedBps}
+                  etaSec={hfDownloadState.etaSec}
+                  status="running"
+                  onCancel={() => handleCancelHfDownload()}
+                />
+              )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {filteredHfRepos.map((repo) => (
+                  <article
+                    key={repo.repoId}
+                    className="p-3.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0B0F13] space-y-2.5 flex flex-col justify-between"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <h3 className="text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                              {repo.title}
+                            </h3>
+                            <span className="px-1.5 py-0.5 text-[10px] tui-pane border border-[#0284C7]/40 text-[#0369A1] dark:border-[#58A6FF]/40 dark:text-[#58A6FF]">
+                              {repo.parameterSize}
+                            </span>
+                            <span className="px-1.5 py-0.5 text-[10px] tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#64748B] dark:text-[#8B98A5]">
+                              {repo.category}
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-[#1D4ED8] dark:text-[#58A6FF] mt-0.5">
+                            <code>{repo.repoId}</code> · {repo.downloads.toLocaleString()} pulls · ★{' '}
+                            {repo.likes.toLocaleString()}
+                          </p>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-[#475569] dark:text-[#8B98A5] leading-relaxed">
+                        {repo.description}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5 pt-2 border-t border-[#CBD2D9]/60 dark:border-[#263038]">
+                      {repo.files.map((f) => {
+                        const badge = vramFitBadge(f.vramFit);
+                        const isActiveDl =
+                          hfDownloadState?.repoId === repo.repoId &&
+                          hfDownloadState?.fileName === f.filename;
+                        const alreadyDownloaded = localGgufFiles.some(
+                          (lf) => lf.filename.toLowerCase() === f.filename.toLowerCase()
+                        );
+                        return (
+                          <div
+                            key={f.filename}
+                            className="p-2 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#101418] flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <code className="text-[11px] font-semibold text-[#111820] dark:text-[#E6EDF3] truncate">
+                                  {f.filename}
+                                </code>
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold tui-pane border border-[#FF8A00]/40 text-[#B45309] dark:text-[#FF8A00]">
+                                  {f.quantization}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-semibold tui-pane border ${badge.cls}`}
+                                >
+                                  {badge.label}
+                                </span>
+                              </div>
+                              <p className="text-[10px] text-[#64748B] dark:text-[#8B98A5] tabular-nums mt-0.5">
+                                Disk: {f.sizeGb.toFixed(2)} GB · Est. VRAM: ~{f.estimatedVramGb.toFixed(1)}{' '}
+                                GB (Host: {hfVramTotalGb} GB)
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={Boolean(hfDownloadState)}
+                                onClick={() => handleStartHfDownload(repo.repoId, f)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45"
+                              >
+                                <Download className="w-3 h-3" aria-hidden="true" />
+                                <span>
+                                  {isActiveDl
+                                    ? `Streaming ${hfDownloadState?.pct ?? 0}%`
+                                    : alreadyDownloaded
+                                      ? 'Re-Download GGUF'
+                                      : 'Download GGUF'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          {/* Local Downloaded GGUF Weights Table */}
+          <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-[#CBD2D9] dark:border-[#263038] bg-[#EAECE8] dark:bg-[#161D24] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                  Downloaded Local GGUF Weights ({localGgufFiles.length})
+                </h3>
+                <p className="text-[11px] text-[#475569] dark:text-[#8B98A5]">
+                  Workspace directory: <code>{mPath(localGgufFolder)}</code> · 1-Click register into Ollama or open in Modelfile Builder.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadHfData(hfQuery)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] tui-pane border border-[#CBD2D9] dark:border-[#263038]"
+              >
+                <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                <span>Refresh Local Files</span>
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0B0F13] text-[11px] text-[#475569] dark:text-[#8B98A5]">
+                    <th className="py-2 px-4">GGUF Filename</th>
+                    <th className="py-2 px-3">Workspace Path</th>
+                    <th className="py-2 px-3">Size</th>
+                    <th className="py-2 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#CBD2D9] dark:divide-[#263038]">
+                  {localGgufFiles.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={4}
+                        className="py-6 px-4 text-center text-[#64748B] dark:text-[#8B98A5]"
+                      >
+                        No local `.gguf` files in <code>{mPath(localGgufFolder)}</code> yet. Click{' '}
+                        <strong>Download GGUF</strong> on any repository card above to stream weights with live speed &amp; ETA.
+                      </td>
+                    </tr>
+                  ) : (
+                    localGgufFiles.map((lf) => (
+                      <tr
+                        key={lf.filename}
+                        className="hover:bg-[#F8FAFC] dark:hover:bg-[#161D24]/60"
+                      >
+                        <td className="py-2.5 px-4 font-semibold text-[#111820] dark:text-[#E6EDF3]">
+                          {lf.filename}
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] text-[#475569] dark:text-[#8B98A5]">
+                          <code>{mPath(lf.relativePath)}</code>
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] tabular-nums text-[#475569] dark:text-[#8B98A5]">
+                          {formatBytesGb(lf.sizeBytes)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={importingGgufFile === lf.filename}
+                              onClick={() => handleImportGgufToOllama(lf)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45"
+                            >
+                              <Zap className="w-3 h-3" aria-hidden="true" />
+                              <span>
+                                {importingGgufFile === lf.filename
+                                  ? 'Registering...'
+                                  : '1-Click Register in Ollama'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMfBase(`./${lf.relativePath}`);
+                                setMfName(
+                                  `${lf.filename
+                                    .replace(/\.gguf$/i, '')
+                                    .toLowerCase()
+                                    .replace(/[^a-z0-9._-]+/g, '-')}:custom`
+                                );
+                                setActiveTab('modelfile');
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] tui-pane border border-[#0284C7] dark:border-[#58A6FF] text-[#0369A1] dark:text-[#58A6FF]"
+                            >
+                              <Sliders className="w-3 h-3" aria-hidden="true" />
+                              <span>Modelfile Builder</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 3: AI PROVIDERS & ROUTING (CONSOLIDATED FROM SETTINGS) */}
+      {activeTab === 'providers' && (
+        <ApiConnectionsPanel
+          token={token}
+          connections={connections}
+          onConnectionsUpdated={onConnectionsUpdated ?? (() => {})}
+        />
+      )}
+
+      {/* TAB 4: MODEL ARENA & BENCHMARK */}
       {activeTab === 'arena' && (
         <div className="space-y-4">
           <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
@@ -776,8 +1970,20 @@ export function LocalAiStudioView({
                 />
               </div>
 
+              {runningArena && (
+                <InlineProgressBar
+                  title={`Benchmarking ${arenaTargets.length} Models in Parallel`}
+                  subtitle="Measuring latency (ms) and throughput (tok/s)..."
+                  pct={55}
+                  status="running"
+                />
+              )}
+
               {arenaError && (
-                <div role="alert" className="px-3 py-2 text-xs tui-pane border border-[#F85149] bg-[#FEF2F2] dark:bg-[#2A1215] text-[#B91C1C] dark:text-[#F85149]">
+                <div
+                  role="alert"
+                  className="px-3 py-2 text-xs tui-pane border border-[#F85149] bg-[#FEF2F2] dark:bg-[#2A1215] text-[#B91C1C] dark:text-[#F85149]"
+                >
                   {arenaError}
                 </div>
               )}
@@ -789,7 +1995,9 @@ export function LocalAiStudioView({
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-45"
                 >
                   <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{runningArena ? 'Benchmarking Models...' : 'Run Side-by-Side Comparison'}</span>
+                  <span>
+                    {runningArena ? 'Benchmarking Models...' : 'Run Side-by-Side Comparison'}
+                  </span>
                 </button>
               </div>
             </form>
@@ -855,12 +2063,16 @@ export function LocalAiStudioView({
               ))}
             </div>
           )}
+
           {/* Persistent Arena Benchmark History */}
           {arenaHistory.length > 0 && (
             <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
               <div className="px-4 py-2.5 border-b border-[#CBD2D9] dark:border-[#263038] bg-[#EAECE8] dark:bg-[#161D24] flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
-                  <History className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#FF8A00]" aria-hidden="true" />
+                  <History
+                    className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#FF8A00]"
+                    aria-hidden="true"
+                  />
                   <h3 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
                     Saved Benchmark History ({arenaHistory.length})
                   </h3>
@@ -899,7 +2111,7 @@ export function LocalAiStudioView({
         </div>
       )}
 
-      {/* TAB 3: MODELFILE BUILDER */}
+      {/* TAB 5: MODELFILE BUILDER */}
       {activeTab === 'modelfile' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <form
@@ -931,7 +2143,7 @@ export function LocalAiStudioView({
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="mf-base" className="block text-[11px] font-semibold">
-                    Base Ollama Model (FROM)
+                    Base Ollama Model or Local GGUF Path (FROM)
                   </label>
                   <input
                     id="mf-base"

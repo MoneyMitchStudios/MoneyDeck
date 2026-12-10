@@ -458,14 +458,41 @@ export interface LocalRunningModel {
   processorSummary: string;
 }
 
+export interface LocalAiModelCatalogItem {
+  id: string;
+  title: string;
+  ollamaTag: string;
+  lmStudioKey: string;
+  parameterSize: string;
+  quantization: string;
+  approxDiskGb: number;
+  approxVramGb: number;
+  category: 'Coding & PowerShell' | 'Reasoning & SysOps' | 'Fast Lightweight' | 'Vision & Multimodal';
+  description: string;
+}
+
+export interface LocalAiSoftwareActionResult {
+  ok: boolean;
+  executedOnHost: boolean;
+  target: 'ollama' | 'lmstudio';
+  action: 'install' | 'start-server' | 'download-model';
+  script: string;
+  message: string;
+}
+
 export interface LocalRuntimeOverview {
   ollamaAvailable: boolean;
+  ollamaInstalled?: boolean;
+  ollamaBinaryPath?: string;
   ollamaBaseUrl: string;
   lmStudioAvailable: boolean;
+  lmStudioInstalled?: boolean;
+  lmStudioBinaryPath?: string;
   lmStudioBaseUrl: string;
   installedModels: LocalOllamaModel[];
   runningModels: LocalRunningModel[];
   lmStudioModels: string[];
+  catalogModels?: LocalAiModelCatalogItem[];
   note?: string;
 }
 
@@ -515,6 +542,9 @@ export interface RagChunkSummary {
   relativePath: string;
   excerpt: string;
   score: number;
+  startLine?: number;
+  endLine?: number;
+  language?: string;
 }
 
 export interface RagIndexStatus {
@@ -946,5 +976,363 @@ export interface AdbDeviceFileEntry {
   size?: string;
 }
 
+export interface ServicesOverviewSnapshot {
+  platform: string;
+  canControl: boolean;
+  services: ServiceEntry[];
+  note?: string;
+}
 
+export interface ListeningPortsSnapshot {
+  ports: ListeningPortEntry[];
+  note?: string;
+}
 
+export interface TelemetryBootstrapPayload {
+  serverStartedAt: string;
+  sampledAt: string;
+  ringBufferSize: number;
+  resourceHistory: ResourceSnapshot[];
+  apSignalHistory: Record<string, number[]>;
+  latestResource: ResourceSnapshot | null;
+  networkRadar: NetworkRadarOverview | null;
+  adbOverview: AdbOverview | null;
+  servicesOverview: ServicesOverviewSnapshot | null;
+  listeningPorts: ListeningPortsSnapshot | null;
+  dockerOverview: DockerOverview | null;
+  dockerStats: DockerContainerStat[];
+  wslOverview: WslOverview | null;
+  vmOverview: VmOverview | null;
+  localAiRuntime: LocalRuntimeOverview | null;
+}
+
+export interface TelemetryStreamFastTickEvent {
+  timestamp: string;
+  resource: ResourceSnapshot;
+}
+
+export interface TelemetryStreamSubsystemEvent {
+  timestamp: string;
+  subsystem: 'network-radar' | 'adb' | 'ops' | 'virt' | 'local-ai';
+  networkRadar?: NetworkRadarOverview;
+  apSignalHistory?: Record<string, number[]>;
+  adbOverview?: AdbOverview;
+  servicesOverview?: ServicesOverviewSnapshot;
+  listeningPorts?: ListeningPortsSnapshot;
+  dockerOverview?: DockerOverview;
+  dockerStats?: DockerContainerStat[];
+  wslOverview?: WslOverview;
+  vmOverview?: VmOverview;
+  localAiRuntime?: LocalRuntimeOverview;
+}
+
+export interface HuggingFaceGgufFile {
+  filename: string;
+  quantization: string;
+  sizeBytes: number;
+  sizeGb: number;
+  estimatedVramGb: number;
+  downloadUrl: string;
+  vramFit: 'fits-vram' | 'partial-offload' | 'cpu-only';
+}
+
+export interface HuggingFaceGgufRepo {
+  repoId: string;
+  title: string;
+  author: string;
+  downloads: number;
+  likes: number;
+  category: 'Coding & PowerShell' | 'Reasoning & SysOps' | 'Fast Lightweight' | 'Vision & Multimodal';
+  parameterSize: string;
+  description: string;
+  updatedAt: string;
+  files: HuggingFaceGgufFile[];
+}
+
+export interface LocalGgufFileEntry {
+  filename: string;
+  fullPath: string;
+  relativePath: string;
+  sizeBytes: number;
+  sizeGb: number;
+  estimatedVramGb: number;
+  modifiedAt: string;
+  suggestedOllamaTag: string;
+}
+
+export interface RagCitedQaResponse {
+  answer: string;
+  citations: Array<{
+    chunkId: string;
+    relativePath: string;
+    startLine: number;
+    endLine: number;
+    score: number;
+    excerpt: string;
+  }>;
+  modelUsed: string;
+  connectionName: string;
+  latencyMs: number;
+  proposedCommand: string | null;
+}
+
+export type AutonomousToolKind =
+  | 'run_readonly_powershell'
+  | 'read_workspace_file'
+  | 'search_workspace_rag'
+  | 'propose_mutating_command'
+  | 'final_synthesis';
+
+export interface AutonomousAgentStep {
+  stepNumber: number;
+  totalSteps: number;
+  timestamp: string;
+  thought: string;
+  tool: AutonomousToolKind;
+  toolInput: string;
+  riskTier: RiskTier;
+  requiresApproval: boolean;
+  executedAutomatically: boolean;
+  observation: string;
+  durationMs: number;
+  status: 'running' | 'completed' | 'paused-for-approval' | 'error';
+}
+
+export interface AutonomousAgentRunResult {
+  goal: string;
+  agentId: string;
+  agentName: string;
+  modelUsed: string;
+  connectionName: string;
+  steps: AutonomousAgentStep[];
+  finalReport: string;
+  proposedMutatingCommand: string | null;
+  pausedForApproval: boolean;
+  totalDurationMs: number;
+}
+
+export type TransferTaskCategory =
+  | 'hf-gguf'
+  | 'gguf-download'
+  | 'ollama-pull'
+  | 'model-pull'
+  | 'software-install'
+  | 'rag-index'
+  | 'zip-export'
+  | 'agent-loop'
+  | 'agent-workflow'
+  | 'benchmark-scan'
+  | 'network-scan'
+  | 'driver-scan'
+  | 'software-update'
+  | 'reg-backup'
+  | 'reg-clean';
+
+export interface TransferTaskItem {
+  id: string;
+  title: string;
+  category: TransferTaskCategory;
+  status: 'running' | 'completed' | 'error' | 'cancelled';
+  progressPct: number;
+  transferredBytes?: number;
+  totalBytes?: number;
+  speedBytesPerSec?: number;
+  etaSeconds?: number | null;
+  stageText: string;
+  startedAt: number;
+  updatedAt: number;
+  canCancel?: boolean;
+}
+
+export interface WinSuiteEnvProbe {
+  platform: NodeJS.Platform;
+  osVersion: string;
+  osBuild: string;
+  osEdition: string;
+  isElevated: boolean;
+  powershellAvailable: boolean;
+  wingetInstalled: boolean;
+  wingetVersion: string | null;
+  gpuVendor: 'nvidia' | 'amd' | 'intel' | 'unknown';
+  gpuName: string;
+  gpuDriverVersion: string;
+  checkedAt: string;
+}
+
+export interface SoftwarePackageUpdate {
+  id: string;
+  name: string;
+  installedVersion: string;
+  availableVersion: string | null;
+  source: 'winget' | 'winget.run' | 'registry';
+  publisher: string;
+  hasUpdate: boolean;
+  releaseNotesUrl?: string;
+  homepageUrl?: string;
+}
+
+export interface HardwareDriverItem {
+  id: string;
+  deviceName: string;
+  deviceClass: string;
+  manufacturer: string;
+  driverVersion: string;
+  driverDate: string;
+  infName: string;
+  status: 'up-to-date' | 'update-available' | 'unknown';
+  latestVersion?: string | null;
+  updateTitle?: string;
+  source: 'wua-com' | 'nvidia-api' | 'amd-api' | 'pnp-wmi';
+  downloadUrl?: string;
+}
+
+export interface DriversUpdatesScanResult {
+  env: WinSuiteEnvProbe;
+  software: SoftwarePackageUpdate[];
+  drivers: HardwareDriverItem[];
+  wingetRunCatalogMatches: SoftwarePackageUpdate[];
+  scannedAt: string;
+  sourcesUsed: string[];
+  note?: string;
+}
+
+export type WinTweakCategory =
+  | 'privacy'
+  | 'bloatware'
+  | 'ui-explorer'
+  | 'network-services'
+  | 'power-storage';
+
+export interface WinTweakItem {
+  id: string;
+  category: WinTweakCategory;
+  title: string;
+  description: string;
+  sourceInspiration: 'ChrisTitusTech/winutil' | 'Raphire/Win11Debloat' | 'hellzerg/optimizer' | 'Builtbybel/Bloatynosy';
+  safetyTier: 'safe' | 'moderate' | 'advanced';
+  requiresRestart: boolean;
+  registryTarget: string;
+  originalValue: string;
+  desiredValue: string;
+  applyScript: string;
+  undoScript: string;
+  applied: boolean | 'unknown';
+}
+
+export interface RegistryBackupSnapshot {
+  id: string;
+  createdAt: string;
+  label: string;
+  trigger: 'manual' | 'auto-tweak' | 'auto-clean' | 'auto-gaming' | 'auto-hardening';
+  hives: string[];
+  fileName: string;
+  filePath: string;
+  sizeBytes: number;
+  restorePointCreated: boolean;
+  executedOnHost: boolean;
+  scriptPreview: string;
+}
+
+export type RegistryAuditCategory =
+  | 'orphaned-uninstall'
+  | 'dead-startup'
+  | 'orphaned-firewall'
+  | 'stale-mui-ext'
+  | 'system-cache';
+
+export interface RegistryAuditFinding {
+  id: string;
+  category: RegistryAuditCategory;
+  title: string;
+  targetPath: string;
+  detail: string;
+  reclaimBytes: number;
+  safeToClean: boolean;
+  cleaned: boolean;
+  cleanScript: string;
+}
+
+export type GamingProfileMode = 'fps' | 'visuals' | 'default';
+
+export interface GamingSettingItem {
+  id: string;
+  group: 'windows-subsystem' | 'nvidia' | 'amd';
+  title: string;
+  description: string;
+  registryOrTool: string;
+  fpsValue: string;
+  visualsValue: string;
+  defaultValue: string;
+  currentValue: string;
+  requiresRestart: boolean;
+  applyFpsScript: string;
+  applyVisualsScript: string;
+  revertDefaultScript: string;
+}
+
+export interface NvidiaTelemetrySnapshot {
+  available: boolean;
+  name: string;
+  driverVersion: string;
+  tempC: number | null;
+  utilizationPct: number | null;
+  vramUsedMb: number | null;
+  vramTotalMb: number | null;
+  powerDrawW: number | null;
+  telemetryServiceDisabled: boolean;
+}
+
+export interface AmdTelemetrySnapshot {
+  available: boolean;
+  adapterName: string;
+  driverVersion: string;
+  ulpsDisabled: boolean;
+  shaderCacheMode: string;
+}
+
+export interface GamingOptimizerOverview {
+  env: WinSuiteEnvProbe;
+  activePreset: GamingProfileMode | 'custom';
+  activePowerPlan: string;
+  nvidia: NvidiaTelemetrySnapshot;
+  amd: AmdTelemetrySnapshot;
+  settings: GamingSettingItem[];
+  nipXmlFpsPreview: string;
+  nipXmlVisualsPreview: string;
+  checkedAt: string;
+}
+
+export interface RdpActiveSession {
+  sessionName: string;
+  username: string;
+  id: number;
+  state: string;
+  clientName?: string;
+}
+
+export interface DefenderAsrRuleStatus {
+  id: string;
+  name: string;
+  description: string;
+  action: 'block' | 'audit' | 'disabled' | 'unknown';
+}
+
+export interface PcHardeningPosture {
+  platform: NodeJS.Platform;
+  isElevated: boolean;
+  rdpEnabled: boolean;
+  rdpNlaRequired: boolean;
+  rdpPort: number;
+  rdpFirewallEnabled: boolean;
+  rdpActiveSessions: RdpActiveSession[];
+  smbv1Enabled: boolean;
+  llmnrDisabled: boolean;
+  netbiosHardened: boolean;
+  uacLevel: 'always-notify' | 'default-dim' | 'no-dim' | 'disabled' | 'unknown';
+  defenderRealtime: boolean;
+  defenderCloudBlock: 'high' | 'default' | 'off' | 'unknown';
+  bitLockerStatus: string;
+  asrRules: DefenderAsrRuleStatus[];
+  hardeningScore: number;
+  checkedAt: string;
+}

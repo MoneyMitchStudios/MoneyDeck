@@ -17,6 +17,7 @@ export type WindowsToolName =
   | 'node'
   | 'npm'
   | 'ollama'
+  | 'lms'
   | 'cmd'
   | 'taskkill';
 
@@ -32,6 +33,9 @@ function discoverUserProfileToolDirs(onlySubpaths?: string[]): string[] {
     'AppData\\Local\\Android\\Sdk\\platform-tools',
     'AppData\\Local\\Microsoft\\WindowsApps',
     'AppData\\Local\\Programs\\Ollama',
+    'AppData\\Local\\Programs\\LM Studio\\resources\\app\\.webpack',
+    '.lmstudio\\bin',
+    '.cache\\lm-studio\\bin',
     'AppData\\Local\\Programs\\Git\\cmd',
     'AppData\\Local\\Programs\\Microsoft VS Code\\bin',
   ];
@@ -144,18 +148,22 @@ export function resolveWindowsBinary(
     case 'taskkill':
       candidates.push(winJoin(sys32, 'taskkill.exe'));
       break;
-    case 'cmd':
-      candidates.push(winJoin(sys32, 'cmd.exe'));
-      break;
-    case 'taskkill':
-      candidates.push(winJoin(sys32, 'taskkill.exe'));
-      break;
     case 'ollama':
       candidates.push(
         winJoin(programFiles, 'Ollama', 'ollama.exe'),
         ...discoverUserProfileToolDirs(['AppData\\Local\\Programs\\Ollama']).map((d) =>
           winJoin(d, 'ollama.exe')
         )
+      );
+      break;
+    case 'lms':
+      candidates.push(
+        winJoin(programFiles, 'LM Studio', 'resources', 'app', '.webpack', 'lms.exe'),
+        ...discoverUserProfileToolDirs([
+          'AppData\\Local\\Programs\\LM Studio\\resources\\app\\.webpack',
+          '.lmstudio\\bin',
+          '.cache\\lm-studio\\bin',
+        ]).map((d) => winJoin(d, 'lms.exe'))
       );
       break;
     case 'adb':

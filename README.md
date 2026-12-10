@@ -1,12 +1,12 @@
 # MoneyDeck
 
-**Local-first Windows Command Deck, Live Telemetry HUD, and Multi-Provider AI Workbench.**
+**Local-first Windows Command Deck, Windows System Suite, Live Telemetry HUD, and Autonomous AI Workbench.**
 
-> Released by **MoneyMitchStudios**
+> Released as **Shareware** by **MoneyMitchStudios**
 
-MoneyDeck is a secured, browser-based local workstation deck designed to run strictly on loopback (`127.0.0.1:3000`) or behind a local-only Microsoft IIS HTTPS reverse proxy (`https://moneydeck.local`). It unifies PowerShell/WSL2 execution, multi-workspace code editing, hardware telemetry, Wi-Fi/LAN discovery, Android ADB tooling, virtualization management, Zero-Trust security controls, and local/cloud AI orchestration in one zero-native-dependency Node.js + React application.
+MoneyDeck is a secured, browser-based workstation command deck engineered to bind strictly to loopback (`127.0.0.1:3000`) or behind a local-only Microsoft IIS HTTPS reverse proxy (`https://moneydeck.local`). Across **17 dedicated modules (`[0]`–`[16]`) in 6 sidebar categories**, it unifies PowerShell 7/WSL2 execution, multi-workspace code editing, live OS hardware telemetry, local Ollama/LM Studio/HuggingFace GGUF orchestration, autonomous PowerShell agent workflows, a dedicated **Windows System Suite** (drivers & software updates, Win10/11 tweaker, `.reg` backup vault, gaming FPS vs. visuals optimizer), Wi-Fi/LAN discovery, Android ADB tooling, and Zero-Trust PC hardening & RDP management.
 
-![MoneyDeck Feldman 3D HUD](./docs/media/02-feldman-3d-hud.png)
+![MoneyDeck — Money 3D Command Deck](./docs/media/02-money-3d-command-deck.png)
 
 ---
 
@@ -20,35 +20,44 @@ MoneyDeck is a secured, browser-based local workstation deck designed to run str
 
 ### Screenshot Gallery
 
-#### Encrypted Local Vault Gate
+#### Encrypted Local Vault Gate (`scrypt`)
 ![MoneyDeck Local Vault Gate](./docs/media/01-vault-gate.png)
 
-#### `[0]` Feldman 3D HUD — Live Singularity Mesh & Core Matrix
-![Feldman 3D HUD](./docs/media/02-feldman-3d-hud.png)
+#### `[0]` Money 3D Command Deck — Live Singularity Mesh & Core Matrix
+![Money 3D Command Deck](./docs/media/02-money-3d-command-deck.png)
 
-#### `[1]` PowerShell & WSL2 Workbench + AI Copilot
-![Workbench & AI Copilot](./docs/media/03-workbench.png)
+#### `[1]` Terminal & Copilot — PowerShell 7, WSL2 & Multi-AI Copilot
+![Terminal & Copilot](./docs/media/03-workbench.png)
 
-#### `[4]` AI Studio & Local Ollama / LM Studio VRAM Manager
-![AI Studio & Models](./docs/media/07-ai-studio.png)
+#### `[4]` AI Model Studio — Ollama, LM Studio, HuggingFace GGUF Hub & Arena
+![AI Model Studio](./docs/media/04-ai-studio.png)
 
-#### `[5]` Agent Hub — Multi-Agent Crews, Workspace RAG & MCP Tools
-![Agent Hub](./docs/media/08-agent-hub.png)
+#### `[5]` Autonomous Agent Hub — Tool-Use Loop, Crews, Cited RAG Vault & MCP
+![Autonomous Agent Hub](./docs/media/05-agent-hub.png)
 
-#### `[6]` Live System Resources & Hardware Headroom
-![System Resources](./docs/media/09-resources.png)
+#### `[6]` Hardware Telemetry — Real-Time CPU, GPU, RAM, Disk & Net
+![Hardware Telemetry](./docs/media/06-resources.png)
 
-#### `[10]` Wi-Fi Spectrum Radar, LAN Discovery & Socket Attribution
-![Wi-Fi & LAN Radar](./docs/media/04-wifi-radar.png)
+#### `[9]` Drivers & Updates — WinGet, `winget.run` v2, WUA COM & Transfer Progress Dock
+![Drivers & Updates](./docs/media/07-win-updates.png)
 
-#### `[11]` Zero-Trust Fortress, AI DLP Redactor & JIT Elevation
-![Zero-Trust & DLP](./docs/media/05-zero-trust.png)
+#### `[10]` Windows 10/11 Tweaker — Curated Reversible Tweaks & Auto `.reg` Backups
+![Windows 10/11 Tweaker](./docs/media/08-win-tweaker.png)
 
-#### `[12]` App Access Matrix, Dry-Run Policy Simulator & SHA-256 Audit Ledger
-![Policies & Audit](./docs/media/10-policies-audit.png)
+#### `[11]` Registry & Backups — `.reg` Snapshot Vault, Restore Points & Safe Hygiene
+![Registry & Backups](./docs/media/09-win-registry.png)
 
-#### `[13]` Multi-Provider API Routing, Local Stack Readiness & Clean IIS ZIP
-![Settings & IIS](./docs/media/06-settings-iis.png)
+#### `[12]` Gaming Optimizer — Competitive FPS vs. Visuals, NVIDIA `.nip` & AMD ULPS
+![Gaming Optimizer](./docs/media/10-win-gaming.png)
+
+#### `[13]` Wi-Fi & LAN Radar — Live Spectrum Sweep, LAN ARP & TCP Sockets
+![Wi-Fi & LAN Radar](./docs/media/11-wifi-radar.png)
+
+#### `[15]` Zero-Trust & Policies — PC Hardening, RDP Manager, Defender ASR & Audit Ledger
+![PC Hardening & Zero-Trust](./docs/media/12-pc-hardening.png)
+
+#### `[16]` Host Settings & IIS — AI Failover, Backups & Clean IIS Install ZIP
+![Host Settings & IIS](./docs/media/13-settings-iis.png)
 
 ---
 
@@ -56,36 +65,63 @@ MoneyDeck is a secured, browser-based local workstation deck designed to run str
 
 - **Local-First & Loopback-Locked**: Runs locally on `127.0.0.1` with explicit workspace path boundaries (`WORKSPACE_ROOT`) and zero cloud telemetry.
 - **Zero Native C++ Dependencies**: Pure TypeScript/Node.js backend and React 19 frontend—no `node-pty`, `better-sqlite3`, or native build toolchains required.
-- **Dual Visual Themes & Private Mode**: Switch between the **Feldman Dark Amber** tactical deck and **Paper White Light** mode, plus one-click **Private Mode** to mask IPs, SSIDs, MACs, device serials, endpoints, and host paths on screen.
-- **Real Host Telemetry Only**: Reads live Windows/host metrics, Wi-Fi/LAN scans, Docker/Git state, WSL2/Hyper-V status, and ADB devices directly from your machine—no mocked system data.
+- **Global Transfer Dock & Inline Progress Bars**: Real-time speed, byte count, ETA, and stage tracking across HuggingFace GGUF model downloads, Ollama pulls, WinGet/driver scans, and registry audits.
+- **Dual Visual Themes & Private Mode**: Switch between the **Money Amber Dark HUD** and **Paper White Light** mode, plus one-click **Private Mode** to mask IPs, SSIDs, MACs, device serials, endpoints, and host paths across every screen.
+- **Reversible Host Mutations**: Windows 10/11 tweaks, gaming presets, RDP/firewall changes, and registry cleanups automatically export timestamped `.reg` rollback snapshots (`logs/registry-backups/`) with optional System Restore Points (`Checkpoint-Computer`) and 1-click undo.
+- **Real Host Telemetry Only**: Reads live Windows/host metrics, WinGet/WUA COM updates, Wi-Fi/LAN scans, Docker/Git state, WSL2/Hyper-V status, and ADB devices directly from your machine—no mocked system data.
 
 ---
 
-## Command Deck Modules (`[0]`–`[13]`)
+## Command Deck Modules (`[0]`–`[16]`)
 
+### 1. Command & Workspace
 | # | Module | Capabilities |
 |---|---|---|
-| **0** | **Feldman 3D HUD** | Interactive 3D wireframe telemetry mesh, compact HUD toggle, live system sparklines, and quick launch into any module. |
-| **1** | **Workbench** | Multi-tab PowerShell / WSL2 terminal with ANSI SGR color rendering, persistent command history, output search/filter, stdout-only copy, auto-scroll lock, and inline AI Copilot. |
-| **2** | **Files & Editor** | Multi-workspace explorer, directory bookmarks, content search, inline code editor, side-by-side line diff preview, and file attachment to AI sessions. |
-| **3** | **Macros & Watchdogs** | Parameterized reusable PowerShell macros and scheduled background watchdog jobs with execution history. |
-| **4** | **AI Studio & Models** | Multi-provider chat & Arena comparison across Gemini, local Ollama (with VRAM & Modelfile controls), OpenAI, Anthropic, OpenRouter, Groq, or custom OpenAI-compatible endpoints. |
-| **5** | **Agent Hub** | Configurable AI agents, multi-stage crews with live streaming progress, local RAG context, MCP tool discovery, and trace inspection. |
-| **6** | **Resources** | Live CPU, GPU, RAM, Disk, and Network telemetry with configurable alert thresholds. |
-| **7** | **Services & Docker** | Windows Services inspection, listening port inventory, Git repository status, and Docker container stats/controls. |
-| **8** | **VMs, WSL2 & Sandbox** | WSL2 distro lifecycle & `.wslconfig` inspection, Hyper-V / VirtualBox management, and Windows Sandbox controls. |
-| **9** | **Android ADB & AI** | USB/Wi-Fi ADB device control, shell access, file browsing, APK utilities, and AI-assisted Logcat analysis. |
-| **10** | **Wi-Fi & LAN Radar** | Live Wi-Fi spectrum/signal radar, local network host discovery, and active TCP/UDP socket table. |
-| **11** | **Zero-Trust & DLP** | TOTP 2FA, AI Data Loss Prevention (DLP) redaction, scheduled File Integrity Monitoring (FIM), JIT elevation, host posture checks, and opt-in refresh session cookie toggle. |
-| **12** | **Policies & Audit** | Granular per-app access matrix, custom command allow/denylists, Dry-Run policy & exfiltration simulator, and the authoritative SHA-256 hash-chained Audit Ledger with monthly `.jsonl` archives. |
-| **13** | **Settings & IIS** | API connection routing & failover, backup/restore with inline diff preview, Local Stack Readiness checklist, redacted logs bundle export, and Clean IIS Install ZIP export. |
+| **0** | **Money 3D Command Deck** | Interactive 3D wireframe singularity mesh, compact HUD toggle, live process & core matrix, aviation radar, and quick launch into any module. |
+| **1** | **Terminal & Copilot** | Multi-tab PowerShell 7 / WSL2 terminal with ANSI SGR color rendering, persistent command history, stdout-only copy, auto-scroll lock, and inline multi-AI Copilot. |
+| **2** | **Workspace & Editor** | Multi-workspace file explorer, directory bookmarks, content search, inline code editor, side-by-side line diff preview, and file attachment to AI sessions. |
+| **3** | **Macros & Automation** | Parameterized reusable PowerShell macros and scheduled background watchdog jobs with execution history. |
+
+### 2. AI & Autonomous Agents
+| # | Module | Capabilities |
+|---|---|---|
+| **4** | **AI Model Studio** | Local Ollama & LM Studio VRAM management, direct **HuggingFace GGUF Hub** search & download with live progress bars, multi-provider chat/Arena (Gemini, OpenAI, Anthropic, OpenRouter, Groq), and Modelfile builder. |
+| **5** | **Autonomous Agent Hub** | Multi-step **Autonomous Agent Workflows** with live PowerShell tool-use loop & policy gate, **Deep RAG Knowledge Vault** with PDF/code chunking and source citations, multi-agent crews, and MCP tool probing. |
+
+### 3. Hardware & Infra
+| # | Module | Capabilities |
+|---|---|---|
+| **6** | **Hardware Telemetry** | Live CPU per-core load, GPU/VRAM, RAM, Disk, and Network telemetry with configurable alert thresholds. |
+| **7** | **Services, Git & Docker** | Windows Services inspection, listening port inventory, Git repository status, and Docker container stats/Compose controls. |
+| **8** | **VMs, WSL2 & Sandbox** | WSL2 distro lifecycle & `.wslconfig` tuner, Hyper-V / VirtualBox management, and Windows Sandbox controls. |
+
+### 4. Windows System Suite
+| # | Module | Capabilities |
+|---|---|---|
+| **9** | **Drivers & Updates** | Scans installed software & updates via `WinGet`, queries live `winget.run` REST API v2 manifests, probes `Microsoft.Update.Session` COM + `Win32_PnPSignedDriver`, and tracks jobs in the Global Transfer Dock. |
+| **10** | **Windows 10/11 Tweaker** | Categorized, reversible tweaks curated from `winutil`, `Win11Debloat`, `optimizer`, and `Bloatynosy` (Privacy, Debloat/AI, UI/Explorer, Network, Power) with PowerShell previews, auto `.reg` backups, and 1-click undo. |
+| **11** | **Registry & Backups** | Manual & automatic `.reg` snapshot vault, optional System Restore Points (`Checkpoint-Computer`), 1-click `.reg` rollback, and conservative orphan/cache hygiene protecting active COM/CLSID/Fonts trees. |
+| **12** | **Gaming Optimizer** | One-click **Competitive Max FPS**, **Enhanced Visuals**, or **Restore OS Defaults** presets tuning HAGS, MPO, MMCSS, Power Plans, GameDVR, NVIDIA (`nvidia-smi`, telemetry strip, `.nip` DRS XML export), and AMD (`EnableUlps`). |
+
+### 5. Network & Mobile
+| # | Module | Capabilities |
+|---|---|---|
+| **13** | **Wi-Fi & LAN Radar** | Live sweeping Wi-Fi spectrum radar, LAN ARP host discovery, Wake-on-LAN, MAC nicknames, and active TCP/UDP socket attribution. |
+| **14** | **Android ADB Bridge** | USB/Wi-Fi ADB device control, interactive shell, file browser, APK utilities, and AI-assisted Logcat analysis. |
+
+### 6. Security & Deployment
+| # | Module | Capabilities |
+|---|---|---|
+| **15** | **Zero-Trust & Policies** | **PC Hardening & RDP Manager** (RDP toggle, NLA enforcement, custom TCP port + firewall sync, `qwinsta` session logoff, SMBv1/LLMNR disable, Defender CloudBlock & ASR rules), TOTP 2FA, AI DLP redactor, App Access Matrix, Dry-Run simulator, and SHA-256 Audit Ledger. |
+| **16** | **Host Settings & IIS** | API connection routing & failover, backup/restore with inline diff preview, Local Stack Readiness checklist, redacted logs bundle export, and Clean IIS Install ZIP export. |
 
 ---
 
 ## Security Architecture
 
-- **Vault Gate**: Protected by a locally configured passphrase (`scrypt`). Sessions default to **RAM-only** in the browser; an optional `HttpOnly` refresh cookie can be enabled in `[11] Zero-Trust & DLP` with strict `Origin`/`Host` and `X-Requested-With` CSRF validation.
+- **Vault Gate**: Protected by a locally configured passphrase (`scrypt`). Sessions default to **RAM-only** in the browser; an optional `HttpOnly` refresh cookie can be enabled in **`[15] Zero-Trust & Policies`** with strict `Origin`/`Host` and `X-Requested-With` CSRF validation.
 - **Command Policy Engine**: Enforces workspace confinement, safe read-only defaults when `ALLOW_LOCAL_POWERSHELL=false`, customizable allow/denylists, and dry-run policy simulation.
+- **Automatic Registry Guardrails**: Every tweak, gaming preset, or PC hardening action creates a pre-change `.reg` backup before mutating the host and exposes the exact PowerShell script prior to or after execution.
 - **Tamper-Evident Audit Ledger**: Every privileged action is hash-chained (SHA-256) and rotated into monthly `logs/audit-YYYY-MM.jsonl` archives for verification and export.
 - **Server-Side Secrets Only**: API keys live solely in your local `.env` file and are never exposed to the browser bundle.
 
@@ -96,8 +132,8 @@ MoneyDeck is a secured, browser-based local workstation deck designed to run str
 ### Prerequisites
 
 - **Node.js 22 LTS** (or newer)
-- **Windows 10/11** with **PowerShell 7 (`pwsh`)** recommended for full host, IIS, Hyper-V/WSL2, and Wi-Fi radar integrations (basic workspace & AI features also run on Linux/macOS)
-- Optional local integrations: **Ollama**, **Docker Desktop**, **Android Platform Tools (`adb`)**, **Git**
+- **Windows 10/11** with **PowerShell 7 (`pwsh`)** recommended for full Windows System Suite, IIS, Hyper-V/WSL2, RDP hardening, and Wi-Fi radar integrations (workspace, AI studio, and preview probes also run on Linux/macOS)
+- Optional local integrations: **Ollama** / **LM Studio**, **WinGet**, **Docker Desktop**, **Android Platform Tools (`adb`)**, **Git**
 
 ### Install & Run Locally
 
@@ -144,11 +180,11 @@ Copy `.env.example` to `.env` and configure as needed (never commit `.env`):
 | `HOST` | `127.0.0.1` | Bind address (keep on loopback for local-only security). |
 | `PORT` | `3000` | HTTP server port. |
 | `WORKSPACE_ROOT` | `X:\MD-Workspace` | Root directory boundary for workspace file & command operations. |
-| `ALLOW_LOCAL_POWERSHELL` | `false` | Set to `true` **only** on your private local PC to enable full PowerShell execution beyond the read-only allowlist. |
+| `ALLOW_LOCAL_POWERSHELL` | `false` | Set to `true` **only** on your private local PC to enable full PowerShell execution and live Windows System Suite / PC Hardening mutations beyond safe read-only checks. |
 | `LOCAL_ACCESS_PASSCODE` | *(empty)* | Optional fixed vault passphrase. Leave empty to set one interactively on first launch. |
 | `GEMINI_API_KEY` | — | Server-side API key for Gemini models. |
 | `GEMINI_MODEL` | *(default)* | Optional Gemini model override. |
-| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GROQ_API_KEY` / `CUSTOM_LLM_API_KEY` | — | Optional server-side keys referenced by environment variable name in **Settings > API Connections**. |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GROQ_API_KEY` / `CUSTOM_LLM_API_KEY` | — | Optional server-side keys referenced by environment variable name in **Host Settings & IIS** / **AI Model Studio**. |
 
 ---
 
@@ -157,7 +193,7 @@ Copy `.env.example` to `.env` and configure as needed (never commit `.env`):
 MoneyDeck includes a full local Windows + Microsoft IIS (URL Rewrite 2.1 + ARR 3.0 + NSSM Windows Service + trusted loopback HTTPS) deployment guide and automated PowerShell scripts:
 
 - See [`MONEYDECK-IIS-LOCAL-SETUP.md`](./MONEYDECK-IIS-LOCAL-SETUP.md) for the step-by-step installation and upgrade manual.
-- Or export a clean, secret-free installation package directly from **`[13] Settings & IIS` → `IIS Setup, Readiness & Clean ZIP`**.
+- Or export a clean, secret-free installation package directly from **`[16] Host Settings & IIS` → `IIS Setup, Readiness & Clean ZIP`**.
 
 ---
 
@@ -169,8 +205,12 @@ MoneyDeck includes a full local Windows + Microsoft IIS (URL Rewrite 2.1 + ARR 3
 
 ---
 
-## License
+## License (Shareware)
 
-This project is licensed under the **MIT License** — see the [`LICENSE`](./LICENSE) file for details.
+This project is distributed under the **MoneyDeck Shareware License** — see [`LICENSE`](./LICENSE) for full terms:
+
+- **Personal & Evaluation Use**: Free for personal, non-commercial use on a single local workstation, or for up to **30 days of evaluation** in a business or multi-workstation environment.
+- **Commercial / Multi-Seat Use**: Requires a registered commercial license from **MoneyMitchStudios**.
+- **Redistribution**: Unmodified non-commercial sharing is permitted only with all copyright notices and `LICENSE` kept intact; bundling, rebranding, or commercial resale without written consent is prohibited.
 
 **Released by MoneyMitchStudios.**

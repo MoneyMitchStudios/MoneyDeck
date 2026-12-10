@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { usePrivacy } from '../lib/PrivacyContext';
+import { useTelemetryStore } from '../lib/TelemetryContext';
 import { useToast } from '../lib/ToastContext';
 import { AviationWifiRadar } from './AviationWifiRadar';
 import type { KnownLanDevice, LanDeviceInfo, NetworkRadarOverview } from '../types/moneydeck';
@@ -42,12 +43,23 @@ export function NetworkRadarView({
 }: NetworkRadarViewProps) {
   const { mIp, mEndpoint, mMac, mSsid, mHost, mText } = usePrivacy();
   const { pushToast } = useToast();
+  const {
+    networkRadar: storeRadar,
+    apSignalHistory: storeApHistory,
+    refreshNetworkRadar,
+  } = useTelemetryStore();
+
   const [activeTab, setActiveTab] = useState<RadarTab>('wifi');
-  const [overview, setOverview] = useState<NetworkRadarOverview | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [overview, setOverview] = useState<NetworkRadarOverview | null>(() => storeRadar);
+  const [loading, setLoading] = useState<boolean>(() => !storeRadar);
   const [autoScanSec, setAutoScanSec] = useState<0 | 10 | 30>(0);
-  const [apSignalHistory, setApSignalHistory] = useState<Record<string, number[]>>({});
-  const [selectedSparkBssid, setSelectedSparkBssid] = useState<string>('');
+  const [apSignalHistory, setApSignalHistory] = useState<Record<string, number[]>>(
+    () => storeApHistory
+  );
+  const [selectedSparkBssid, setSelectedSparkBssid] = useState<string>(() => {
+    const first = storeRadar?.wifiNetworks?.[0];
+    return first ? first.bssid || first.ssid : '';
+  });
   const [probingIp, setProbingIp] = useState<string | null>(null);
   const [probedResults, setProbedResults] = useState<
     Record<string, { latencyMs: number; openPorts: number[] }>
@@ -72,26 +84,33 @@ export function NetworkRadarView({
     latencyMs: number;
   } | null>(null);
 
+  // Sync live SSE updates from global TelemetryStore
+  useEffect(() => {
+    if (storeRadar) {
+      setOverview(storeRadar);
+      setLoading(false);
+      if (storeRadar.wifiNetworks.length > 0) {
+        setSelectedSparkBssid((curr) =>
+          curr && storeRadar.wifiNetworks.some((w) => (w.bssid || w.ssid) === curr)
+            ? curr
+            : storeRadar.wifiNetworks[0].bssid || storeRadar.wifiNetworks[0].ssid
+        );
+      }
+    }
+  }, [storeRadar]);
+
+  useEffect(() => {
+    if (Object.keys(storeApHistory).length > 0) {
+      setApSignalHistory(storeApHistory);
+    }
+  }, [storeApHistory]);
+
   const loadRadar = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.getNetworkRadarOverview(token);
-      setOverview(res);
-      if (res.wifiNetworks.length > 0) {
-        setApSignalHistory((prev) => {
-          const next = { ...prev };
-          for (const net of res.wifiNetworks) {
-            const key = net.bssid || net.ssid;
-            const series = prev[key] ?? [];
-            next[key] = [...series.slice(-23), net.signalPct];
-          }
-          return next;
-        });
-        setSelectedSparkBssid((curr) =>
-          curr && res.wifiNetworks.some((w) => (w.bssid || w.ssid) === curr)
-            ? curr
-            : res.wifiNetworks[0].bssid || res.wifiNetworks[0].ssid
-        );
+      const res = await refreshNetworkRadar();
+      if (res) {
+        setOverview(res);
       }
     } catch (err) {
       setStatusNotice({
@@ -101,11 +120,13 @@ export function NetworkRadarView({
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [refreshNetworkRadar]);
 
   useEffect(() => {
-    loadRadar();
-  }, [loadRadar]);
+    if (!storeRadar) {
+      void loadRadar();
+    }
+  }, [storeRadar, loadRadar]);
 
   useEffect(() => {
     if (autoScanSec === 0) return;

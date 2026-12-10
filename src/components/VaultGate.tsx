@@ -28,7 +28,7 @@ interface VaultGateProps {
 const CAPABILITIES = [
   {
     index: '01',
-    title: 'Feldman 3D HUD & Live Resources',
+    title: 'Money 3D Command Deck & Live Resources',
     detail:
       'Real-time CPU per-core load, RAM allocation, GPU/VRAM, disk volumes, and active OS processes visualized in an interactive 3D topology.',
     icon: Activity,
@@ -185,7 +185,7 @@ export function VaultGate({
             <button
               type="button"
               onClick={onToggleTheme}
-              aria-label={darkMode ? 'Switch to Paper White Light Mode' : 'Switch to Feldman Dark HUD'}
+              aria-label={darkMode ? 'Switch to Paper White Light Mode' : 'Switch to Money Dark HUD'}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold tui-pane border border-[#CBD5E1] dark:border-[#2C1F12] bg-white dark:bg-[#101418] text-[#0F172A] dark:text-[#F5E7D6] hover:border-[#0284C7] dark:hover:border-[#FF8A00] transition-colors whitespace-nowrap"
             >
               {darkMode ? (
@@ -196,7 +196,7 @@ export function VaultGate({
               ) : (
                 <>
                   <Moon className="w-3.5 h-3.5 text-[#0284C7]" aria-hidden="true" />
-                  <span>Feldman Dark</span>
+                  <span>Money Dark</span>
                 </>
               )}
             </button>

@@ -4,6 +4,7 @@ import { resolveConfinedWorkspacePath } from './workspaceFs.ts';
 import { validateConnectionUrl } from './aiRouter.ts';
 import type {
   AgentTraceEntry,
+  AutonomousToolKind,
   McpToolServer,
   RagChunkSummary,
 } from '../types/moneydeck.ts';
@@ -13,6 +14,9 @@ export interface RagChunkRecord {
   relativePath: string;
   content: string;
   tokens: Set<string>;
+  startLine: number;
+  endLine: number;
+  language: string;
 }
 
 const IGNORED_RAG_DIRS = new Set([
@@ -46,9 +50,40 @@ const ALLOWED_RAG_EXTS = new Set([
   '.sql',
   '.css',
   '.html',
+  '.log',
 ]);
 
 const SAFE_STDIO_BIN_REGEX = /^[A-Za-z0-9._-]+$/;
+
+function detectLanguageFromPath(relativePath: string): string {
+  const ext = path.extname(relativePath).toLowerCase();
+  switch (ext) {
+    case '.ts':
+    case '.tsx':
+      return 'TypeScript';
+    case '.js':
+    case '.jsx':
+      return 'JavaScript';
+    case '.ps1':
+    case '.psm1':
+      return 'PowerShell';
+    case '.py':
+      return 'Python';
+    case '.md':
+      return 'Markdown';
+    case '.json':
+      return 'JSON';
+    case '.yml':
+    case '.yaml':
+      return 'YAML';
+    case '.sql':
+      return 'SQL';
+    case '.sh':
+      return 'Bash';
+    default:
+      return 'Text';
+  }
+}
 
 export function extractTemplateVariables(body: string): string[] {
   const found = new Set<string>();
@@ -82,23 +117,54 @@ export function chunkTextForRag(
   chunkSize = 900,
   overlap = 140
 ): RagChunkRecord[] {
-  const clean = text.replace(/\r\n/g, '\n').trim();
-  if (!clean) return [];
+  const normalized = text.replace(/\r\n/g, '\n');
+  if (!normalized.trim()) return [];
+
+  // Build line start offset table so every chunk has exact 1-based startLine and endLine
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < normalized.length; i++) {
+    if (normalized[i] === '\n') {
+      lineStarts.push(i + 1);
+    }
+  }
+
+  const offsetToLine = (offset: number): number => {
+    let low = 0;
+    let high = lineStarts.length - 1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (lineStarts[mid] <= offset) {
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return Math.max(1, high + 1);
+  };
+
+  const language = detectLanguageFromPath(relativePath);
   const chunks: RagChunkRecord[] = [];
   let cursor = 0;
   let idx = 0;
 
-  while (cursor < clean.length && idx < 40) {
-    const slice = clean.slice(cursor, cursor + chunkSize).trim();
+  while (cursor < normalized.length && idx < 45) {
+    const endOffset = Math.min(normalized.length, cursor + chunkSize);
+    const rawSlice = normalized.slice(cursor, endOffset);
+    const slice = rawSlice.trim();
     if (slice.length >= 24) {
+      const startLine = offsetToLine(cursor);
+      const endLine = offsetToLine(Math.max(cursor, endOffset - 1));
       chunks.push({
-        id: `${relativePath}#${idx}`,
+        id: `${relativePath}#L${startLine}-L${endLine}`,
         relativePath,
         content: slice,
         tokens: new Set(tokenizeForRag(`${relativePath} ${slice}`)),
+        startLine,
+        endLine,
+        language,
       });
     }
-    if (cursor + chunkSize >= clean.length) break;
+    if (endOffset >= normalized.length) break;
     cursor += Math.max(200, chunkSize - overlap);
     idx += 1;
   }
@@ -108,7 +174,8 @@ export function chunkTextForRag(
 
 export function buildWorkspaceRagIndex(
   workspaceRoot: string,
-  folders: string[] = ['']
+  folders: string[] = [''],
+  onProgress?: (info: { filesProcessed: number; chunksCreated: number; currentFile: string }) => void
 ): { fileCount: number; chunks: RagChunkRecord[]; indexedFolders: string[] } {
   const cleanFolders = folders
     .map((f) => f.trim().replace(/^\/+/, ''))
@@ -117,9 +184,9 @@ export function buildWorkspaceRagIndex(
 
   const chunks: RagChunkRecord[] = [];
   const seenFiles = new Set<string>();
-  const MAX_FILES = 140;
-  const MAX_CHUNKS = 1400;
-  const MAX_FILE_BYTES = 180 * 1024;
+  const MAX_FILES = 160;
+  const MAX_CHUNKS = 1600;
+  const MAX_FILE_BYTES = 200 * 1024;
 
   function walk(absDir: string, depth: number) {
     if (depth > 5 || seenFiles.size >= MAX_FILES || chunks.length >= MAX_CHUNKS) return;
@@ -162,6 +229,11 @@ export function buildWorkspaceRagIndex(
             for (const c of fileChunks) {
               if (chunks.length < MAX_CHUNKS) chunks.push(c);
             }
+            onProgress?.({
+              filesProcessed: seenFiles.size,
+              chunksCreated: chunks.length,
+              currentFile: rel,
+            });
           }
         } catch {
           // Skip unreadable files
@@ -217,15 +289,18 @@ export function searchRagChunks(
       scored.push({
         id: chunk.id,
         relativePath: chunk.relativePath,
-        excerpt: chunk.content.slice(0, 380),
+        excerpt: chunk.content.slice(0, 420),
         score: Number(score.toFixed(2)),
+        startLine: chunk.startLine,
+        endLine: chunk.endLine,
+        language: chunk.language,
       });
     }
   }
 
   return scored
     .sort((a, b) => b.score - a.score)
-    .slice(0, Math.max(1, Math.min(10, topK)));
+    .slice(0, Math.max(1, Math.min(12, topK)));
 }
 
 export function validateMcpServerPayload(input: {
@@ -478,8 +553,11 @@ export async function searchRagSemanticWithOllama(
     const scored: RagChunkSummary[] = candidateChunks.map((ch, idx) => ({
       id: ch.id,
       relativePath: ch.relativePath,
-      excerpt: ch.content.slice(0, 380),
+      excerpt: ch.content.slice(0, 420),
       score: Number((cosineSimilarity(qVec, data.embeddings![idx + 1]) * 10).toFixed(2)),
+      startLine: ch.startLine,
+      endLine: ch.endLine,
+      language: ch.language,
     }));
     scored.sort((a, b) => b.score - a.score);
     return { matches: scored.slice(0, topK), modeUsed: 'semantic' };
@@ -491,3 +569,102 @@ export async function searchRagSemanticWithOllama(
     };
   }
 }
+
+export interface PlannedAutonomousStep {
+  thought: string;
+  tool: AutonomousToolKind;
+  toolInput: string;
+}
+
+/**
+ * Generates a deterministic, goal-aware multi-step ReAct tool-use plan for the Autonomous Agent Loop.
+ * Used to seed or guide multi-step PowerShell + RAG + workspace inspection workflows.
+ */
+export function buildAutonomousToolSequence(goal: string): PlannedAutonomousStep[] {
+  const g = goal.toLowerCase();
+  const steps: PlannedAutonomousStep[] = [];
+
+  if (/port|socket|network|iis|3000|listen|connection|wifi|lan/i.test(g)) {
+    steps.push({
+      thought: 'Inspect active listening TCP ports and owning process IDs on the local host.',
+      tool: 'run_readonly_powershell',
+      toolInput:
+        'Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -First 12 LocalAddress, LocalPort, OwningProcess | Format-Table -AutoSize',
+    });
+  } else if (/disk|storage|volume|space|drive/i.test(g)) {
+    steps.push({
+      thought: 'Query mounted disk volumes, free capacity, and filesystem health.',
+      tool: 'run_readonly_powershell',
+      toolInput: 'Get-PSDrive -PSProvider FileSystem | Select-Object Name, Used, Free, Root',
+    });
+  } else if (/service|docker|hyper-v|vmms|wsl/i.test(g)) {
+    steps.push({
+      thought: 'Inspect running system services and virtualization/daemon status.',
+      tool: 'run_readonly_powershell',
+      toolInput:
+        'Get-Service | Where-Object {$_.Status -eq "Running"} | Select-Object -First 12 Name, DisplayName, Status',
+    });
+  } else {
+    steps.push({
+      thought: 'Sample top active processes ordered by working set memory and CPU time.',
+      tool: 'run_readonly_powershell',
+      toolInput:
+        'Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 Id, ProcessName, CPU, @{N="MemoryMB";E={[math]::Round($_.WorkingSet64/1MB,1)}}',
+    });
+  }
+
+  // Step 2: Workspace RAG Knowledge Vault lookup relevant to the goal
+  steps.push({
+    thought: `Cross-reference the workspace Knowledge Vault for files and scripts matching "${goal.slice(0, 60)}".`,
+    tool: 'search_workspace_rag',
+    toolInput: goal.slice(0, 90),
+  });
+
+  // Step 3: Secondary read-only host probe or mutating proposal if requested
+  if (/restart|stop|kill|clean|fix|remediate|reset/i.test(g)) {
+    steps.push({
+      thought:
+        'The goal requests a state-modifying remediation action. Propose the command and pause for explicit operator approval.',
+      tool: 'propose_mutating_command',
+      toolInput: /service|iis/i.test(g)
+        ? 'Restart-Service -Name W3SVC -Force'
+        : 'Clear-RecycleBin -Force -ErrorAction SilentlyContinue',
+    });
+  } else {
+    steps.push({
+      thought: 'Verify git repository working tree status and recent workspace changes.',
+      tool: 'run_readonly_powershell',
+      toolInput: 'git status --short --branch',
+    });
+  }
+
+  return steps;
+}
+
+export function buildGroundedRagFallbackAnswer(
+  question: string,
+  citations: Array<{
+    chunkId: string;
+    relativePath: string;
+    startLine: number;
+    endLine: number;
+    score: number;
+    excerpt: string;
+  }>
+): string {
+  if (citations.length === 0) {
+    return `No indexed workspace chunks matched "${question}". Click **Rebuild RAG Index** to scan your active workspace files.`;
+  }
+  const lines: string[] = [
+    `Grounded Knowledge Vault synthesis for **"${question}"** across ${citations.length} cited workspace source(s):`,
+    '',
+  ];
+  citations.forEach((c, idx) => {
+    const cleanExcerpt = c.excerpt.replace(/\s+/g, ' ').trim().slice(0, 220);
+    lines.push(
+      `${idx + 1}. **[${c.relativePath}:L${c.startLine}-L${c.endLine}]** (score ${c.score}): ${cleanExcerpt}...`
+    );
+  });
+  return lines.join('\n');
+}
+

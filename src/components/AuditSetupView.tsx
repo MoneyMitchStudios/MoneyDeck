@@ -24,7 +24,7 @@ import {
 } from '../lib/advancedSetupDoc';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useToast } from '../lib/ToastContext';
-import { ApiConnectionsPanel } from './ApiConnectionsPanel';
+import { InlineProgressBar, useTransferProgress } from '../lib/TransferProgressContext';
 import { AdvancedSettingsPanel } from './AdvancedSettingsPanel';
 import type {
   AiUsageTelemetry,
@@ -54,7 +54,7 @@ interface AuditSetupViewProps {
   onRefreshAudit: () => void;
 }
 
-type SettingsSectionTab = 'api' | 'preferences' | 'iis-audit';
+type SettingsSectionTab = 'preferences' | 'iis-audit';
 type ExportTab = 'iis-webconfig' | 'iis-setup' | 'nssm-service' | 'upgrade-script' | 'ps1-launcher';
 type ManualTab = 'pc' | 'iis' | 'site' | 'service' | 'verify' | 'full-md';
 
@@ -65,13 +65,13 @@ export function AuditSetupView({
   settings,
   aiUsage,
   auditEntries,
-  onConnectionsUpdated,
   onSettingsUpdated,
   onBackupRestored,
 }: AuditSetupViewProps) {
   const { privateMode, mPath, mText } = usePrivacy();
   const toast = useToast();
-  const [sectionTab, setSectionTab] = useState<SettingsSectionTab>('api');
+  const transfer = useTransferProgress();
+  const [sectionTab, setSectionTab] = useState<SettingsSectionTab>('preferences');
   const [exportTab, setExportTab] = useState<ExportTab>('iis-webconfig');
   const [manualTab, setManualTab] = useState<ManualTab>('pc');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -150,6 +150,14 @@ export function AuditSetupView({
   async function handleDownloadCleanZip() {
     setZipError(null);
     setDownloadingZip(true);
+    const taskId = `clean-install-zip-${Date.now()}`;
+    transfer.startTask({
+      id: taskId,
+      category: 'zip-export',
+      title: 'Clean Local IIS Install Bundle (.zip)',
+      subtitle: 'Packing web.config, PowerShell installers & clean workspace...',
+      pct: 55,
+    });
     try {
       const blob = await api.downloadInstallBundle(token);
       const url = URL.createObjectURL(blob);
@@ -160,7 +168,9 @@ export function AuditSetupView({
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      transfer.completeTask(taskId, 'Downloaded moneydeck-local-iis-install.zip');
     } catch {
+      transfer.failTask(taskId, 'Could not download clean install ZIP');
       setZipError('Could not download the clean install ZIP. Please try again.');
     } finally {
       setDownloadingZip(false);
@@ -191,6 +201,14 @@ export function AuditSetupView({
   async function handleDownloadRedactedLogs() {
     if (downloadingBundle) return;
     setDownloadingBundle(true);
+    const taskId = `redacted-logs-${Date.now()}`;
+    transfer.startTask({
+      id: taskId,
+      category: 'zip-export',
+      title: 'Redacted Support Diagnostics Bundle (.json)',
+      subtitle: 'Stripping secrets and packing diagnostics...',
+      pct: 55,
+    });
     try {
       const blob = await api.downloadRedactedLogsBundle(token);
       const url = URL.createObjectURL(blob);
@@ -201,9 +219,12 @@ export function AuditSetupView({
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      transfer.completeTask(taskId, 'Redacted support diagnostics bundle downloaded.');
       toast.success('Redacted support diagnostics bundle downloaded.');
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Unable to export redacted logs bundle.');
+      const msg = err instanceof ApiError ? err.message : 'Unable to export redacted logs bundle.';
+      transfer.failTask(taskId, msg);
+      toast.error(msg);
     } finally {
       setDownloadingBundle(false);
     }
@@ -215,31 +236,48 @@ export function AuditSetupView({
       <div
         role="tablist"
         aria-label="Settings and IIS sections"
-        className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane px-4 py-2 flex flex-wrap items-center gap-1.5"
+        className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane px-4 py-2 flex flex-wrap items-center justify-between gap-2"
       >
-        {(
-          [
-            { id: 'api', label: 'API Connections & Models' },
-            { id: 'preferences', label: 'AI Routing, Alerts & State Backup' },
-            { id: 'iis-audit', label: 'IIS Setup, Readiness & Clean ZIP' },
-          ] as Array<{ id: SettingsSectionTab; label: string }>
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={sectionTab === tab.id}
-            onClick={() => setSectionTab(tab.id)}
-            className={`px-3 py-1.5 text-xs tui-pane border transition-colors whitespace-nowrap ${
-              sectionTab === tab.id
-                ? 'border-[#111820] bg-[#111820] text-white dark:border-[#3FB950] dark:bg-[#161D24] dark:text-[#3FB950] font-semibold'
-                : 'border-transparent text-[#475569] dark:text-[#8B98A5] hover:text-[#111820] dark:hover:text-[#E6EDF3]'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'preferences', label: 'Host Preferences, AI Failover & State Backup' },
+              { id: 'iis-audit', label: 'IIS Setup, Stack Readiness & Clean Install ZIP' },
+            ] as Array<{ id: SettingsSectionTab; label: string }>
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={sectionTab === tab.id}
+              onClick={() => setSectionTab(tab.id)}
+              className={`px-3 py-1.5 text-xs tui-pane border transition-colors whitespace-nowrap ${
+                sectionTab === tab.id
+                  ? 'border-[#111820] bg-[#111820] text-white dark:border-[#3FB950] dark:bg-[#161D24] dark:text-[#3FB950] font-semibold'
+                  : 'border-transparent text-[#475569] dark:text-[#8B98A5] hover:text-[#111820] dark:hover:text-[#E6EDF3]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <span className="text-[11px] text-[#475569] dark:text-[#8B98A5]">
+          AI Provider endpoints live in <strong className="text-[#1E6F3C] dark:text-[#3FB950]">[4] AI Model Studio → Providers &amp; Routing</strong>
+        </span>
       </div>
+
+      {(downloadingZip || downloadingBundle) && (
+        <InlineProgressBar
+          title={
+            downloadingZip
+              ? 'Packing Clean Local IIS Install Bundle (.zip)'
+              : 'Packing Redacted Support Diagnostics Bundle (.json)'
+          }
+          subtitle="Streaming archive from local loopback server..."
+          pct={65}
+          status="running"
+        />
+      )}
 
       {sectionTab === 'preferences' && (
         <AdvancedSettingsPanel
@@ -252,14 +290,8 @@ export function AuditSetupView({
         />
       )}
 
-      {sectionTab === 'api' && (
+      {sectionTab === 'iis-audit' && (
         <>
-      {/* Multi-Provider API Connections & Models Settings */}
-      <ApiConnectionsPanel
-        token={token}
-        connections={connections}
-        onConnectionsUpdated={onConnectionsUpdated}
-      />
 
       {/* Live API & Connection Diagnostics Card */}
       <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
@@ -350,11 +382,7 @@ export function AuditSetupView({
           )}
         </div>
       </section>
-        </>
-      )}
 
-      {sectionTab === 'iis-audit' && (
-        <>
       {/* Local Stack Readiness Checklist & Support Diagnostics */}
       <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
         <div className="px-4 py-2.5 border-b border-[#CBD2D9] dark:border-[#263038] bg-[#EAECE8] dark:bg-[#161D24] flex flex-wrap items-center justify-between gap-3">
@@ -689,8 +717,8 @@ export function AuditSetupView({
       <div className="px-4 py-3 bg-[#F8FAFC] dark:bg-[#0B0F13] border border-[#CBD2D9] dark:border-[#263038] tui-pane flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="text-[#475569] dark:text-[#8B98A5]">
           <strong className="text-[#111820] dark:text-[#E6EDF3]">Authoritative Audit Ledger:</strong>{' '}
-          The SHA-256 hash-chained Audit Ledger ({auditEntries.length} live events) and Monthly JSONL Archives have been consolidated into{' '}
-          <strong className="text-[#1E6F3C] dark:text-[#3FB950]">[12] Policies &amp; Audit</strong>.
+          The SHA-256 hash-chained Audit Ledger ({auditEntries.length} live events), App Access Matrix, and Command Guardrails are consolidated inside{' '}
+          <strong className="text-[#1E6F3C] dark:text-[#3FB950]">[15] Zero-Trust &amp; Policies</strong>.
         </span>
       </div>
         </>

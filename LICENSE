@@ -1,21 +1,55 @@
-MIT License
+MoneyDeck Shareware License (Personal & Evaluation Use)
 
-Copyright (c) 2026 MoneyMitchStudios
+Copyright (c) 2026 MoneyMitchStudios. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+SOFTWARE: MoneyDeck ("the Software"), including source code, scripts, UI assets,
+and accompanying documentation.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. SHAREWARE GRANT (PERSONAL & EVALUATION USE)
+MoneyDeck is distributed as SHAREWARE. You are granted a non-exclusive,
+non-transferable license to download, install, and use the Software free of
+charge for:
+  a) Personal, non-commercial use on a single private local workstation; OR
+  b) Evaluation and testing purposes for up to thirty (30) days in a
+     business, organizational, or multi-workstation environment.
+
+2. COMMERCIAL & MULTI-SEAT LICENSING
+Continued use after the 30-day evaluation period in any commercial, corporate,
+managed-service, or multi-workstation environment requires purchasing a
+registered commercial license from MoneyMitchStudios.
+
+3. REDISTRIBUTION RULES
+You may share unmodified copies of the Software (including this LICENSE file
+and original MoneyMitchStudios notices) for non-commercial evaluation only,
+provided that:
+  a) All copyright notices, branding, and this LICENSE file remain intact;
+  b) No fee is charged for the Software itself beyond reasonable media costs;
+  c) The Software is not bundled, rebranded, resold, or redistributed as part
+     of a commercial product or hosted service without prior written consent
+     from MoneyMitchStudios.
+
+4. RESTRICTIONS
+Except where expressly permitted by applicable law, you may not:
+  a) Remove, obscure, or alter any copyright, trademark, or Shareware license
+     notices contained in the Software;
+  b) Sublicense, rent, lease, or offer MoneyDeck as a multi-tenant SaaS or
+     remote-exposure service;
+  c) Bypass or strip license, attribution, or security boundary notices.
+
+5. SYSTEM MODIFICATION & DISCLAIMER OF WARRANTY
+MoneyDeck includes administrative utilities capable of modifying Windows
+Registry keys, system services, drivers, power plans, RDP/firewall rules,
+and GPU/OS settings. ALWAYS review PowerShell previews and retain automatic
+.reg backups and System Restore Points before applying host mutations.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+FITNESS FOR A PARTICULAR PURPOSE, DATA INTEGRITY, OR NON-INFRINGEMENT. IN NO
+EVENT SHALL MONEYMITCHSTUDIOS OR ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING
+SYSTEM INSTABILITY, DATA LOSS, OR BUSINESS INTERRUPTION) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGE.
+
+For commercial licensing, multi-seat keys, or support inquiries, contact:
+MoneyMitchStudios (https://github.com/MoneyMitchStudios/MoneyDeck)

@@ -19,6 +19,8 @@ import {
 import { api, ApiError } from '../lib/api';
 import { useIsDarkTheme } from '../lib/useIsDarkTheme';
 import { usePrivacy } from '../lib/PrivacyContext';
+import { useTelemetryStore } from '../lib/TelemetryContext';
+import { lerpNumberArray, lerpScalar } from '../lib/telemetryMath';
 import { useToast } from '../lib/ToastContext';
 import type { ResourceAlertThresholds, ResourceSnapshot } from '../types/moneydeck';
 
@@ -293,13 +295,14 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
   const isDark = useIsDarkTheme();
   const { mHost, mIp, mPath } = usePrivacy();
   const { pushToast } = useToast();
+  const { resourceHistory: storeHistory, refreshResources } = useTelemetryStore();
   const thresholds: ResourceAlertThresholds = alerts ?? {
     cpuPct: 85,
     ramPct: 85,
     gpuTempC: 82,
     diskPct: 90,
   };
-  const [history, setHistory] = useState<ResourceSnapshot[]>([]);
+  const [history, setHistory] = useState<ResourceSnapshot[]>(() => storeHistory);
   const [paused, setPaused] = useState(false);
   const [cadenceMs, setCadenceMs] = useState<PollCadenceMs>(1000);
   const [error, setError] = useState<string | null>(null);
@@ -317,16 +320,26 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
   const lastAlertTsRef = useRef<string | null>(null);
   const dieCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  // Sync live SSE stream from global TelemetryStore whenever not paused (1s cadence)
+  useEffect(() => {
+    if (paused) return;
+    if (storeHistory.length > 0 && (cadenceMs === 1000 || history.length === 0)) {
+      setHistory(storeHistory.slice(-MAX_HISTORY_POINTS));
+    }
+  }, [storeHistory, paused, cadenceMs, history.length]);
+
   const fetchSample = useCallback(async () => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     setSampling(true);
     try {
-      const snap = await api.getSystemResources(token);
-      setHistory((prev) => {
-        const next = [...prev, snap];
-        return next.length > MAX_HISTORY_POINTS ? next.slice(-MAX_HISTORY_POINTS) : next;
-      });
+      const snap = await refreshResources(true);
+      if (snap) {
+        setHistory((prev) => {
+          const next = [...prev, snap];
+          return next.length > MAX_HISTORY_POINTS ? next.slice(-MAX_HISTORY_POINTS) : next;
+        });
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sample host hardware telemetry.');
@@ -334,18 +347,20 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
       inFlightRef.current = false;
       setSampling(false);
     }
-  }, [token]);
+  }, [refreshResources]);
 
-  // Initial sample on mount
+  // If global store wasn't populated yet on mount, trigger a single sample
   useEffect(() => {
-    fetchSample();
-  }, [fetchSample]);
+    if (storeHistory.length === 0) {
+      void fetchSample();
+    }
+  }, [storeHistory.length, fetchSample]);
 
-  // Live polling loop
+  // Slower custom polling loop (2s / 5s) when user selects non-1s cadence
   useEffect(() => {
-    if (paused) return;
+    if (paused || cadenceMs === 1000) return;
     const timer = window.setInterval(() => {
-      fetchSample();
+      void fetchSample();
     }, cadenceMs);
     return () => window.clearInterval(timer);
   }, [paused, cadenceMs, fetchSample]);
@@ -505,7 +520,7 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
     paused,
   };
 
-  // 3D Isometric Processor Die & Thermal Vector Canvas (driven strictly by real CPU%, RAM%, and per-core array)
+  // 3D Isometric Processor Die & Thermal Vector Canvas (60fps Lerp Interpolated + IntersectionObserver Gated)
   useEffect(() => {
     const canvas = dieCanvasRef.current;
     if (!canvas) return;
@@ -514,7 +529,19 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
 
     let animId = 0;
     let angle = 0.6;
-    let lastDieTs = 0;
+    let isVisible = true;
+    let smoothCpu = dieMetricsRef.current.cpuPct;
+    let smoothRam = dieMetricsRef.current.ramPct;
+    let smoothCores: number[] = dieMetricsRef.current.cores.map((c) => c.usagePct);
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) isVisible = entry.isIntersecting;
+      },
+      { threshold: 0.05 }
+    );
+    io.observe(canvas);
 
     const verts: Array<[number, number, number]> = [
       [-1, -1, -1],
@@ -532,23 +559,27 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
       [0, 4], [1, 5], [2, 6], [3, 7],
     ];
 
-    const renderDie = (now = 0) => {
+    const renderDie = () => {
       const m = dieMetricsRef.current;
-      if (document.hidden && !m.paused) {
+      if ((document.hidden || !isVisible) && !m.paused) {
         animId = window.requestAnimationFrame(renderDie);
         return;
       }
-      if (!m.paused && lastDieTs && now - lastDieTs < 33) {
-        animId = window.requestAnimationFrame(renderDie);
-        return;
-      }
-      lastDieTs = now;
-      const cpuFactor = Math.max(0, Math.min(1, m.cpuPct / 100));
-      const ramFactor = Math.max(0, Math.min(1, m.ramPct / 100));
+
+      smoothCpu = lerpScalar(smoothCpu, m.cpuPct, 0.14);
+      smoothRam = lerpScalar(smoothRam, m.ramPct, 0.14);
+      smoothCores = lerpNumberArray(
+        smoothCores,
+        m.cores.map((c) => c.usagePct),
+        0.16
+      );
+
+      const cpuFactor = Math.max(0, Math.min(1, smoothCpu / 100));
+      const ramFactor = Math.max(0, Math.min(1, smoothRam / 100));
 
       if (!m.paused) {
-        // Real CPU load drives rotational velocity (slow at idle, fast under compute load)
-        angle += 0.012 + cpuFactor * 0.048;
+        // Real CPU load drives rotational velocity smoothly at 60fps
+        angle += 0.006 + cpuFactor * 0.024;
       }
 
       const w = canvas.width;
@@ -558,16 +589,16 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
       const cx = w * 0.5;
       const cy = h * 0.52;
 
-      // Outer tactical ring + real per-core radial ticks
+      // Outer tactical ring + 60fps interpolated per-core radial ticks
       ctx.strokeStyle = m.isDark ? 'rgba(255, 138, 0, 0.22)' : 'rgba(2, 132, 199, 0.28)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.ellipse(cx, cy + 16, 62, 24, 0, 0, Math.PI * 2);
       ctx.stroke();
 
-      const coreCount = Math.min(16, m.cores.length);
+      const coreCount = Math.min(16, smoothCores.length);
       for (let i = 0; i < coreCount; i++) {
-        const coreLoad = Math.max(0, Math.min(1, (m.cores[i]?.usagePct ?? 0) / 100));
+        const coreLoad = Math.max(0, Math.min(1, (smoothCores[i] ?? 0) / 100));
         const theta = (i / Math.max(1, coreCount)) * Math.PI * 2 + angle * 0.4;
         const x0 = cx + Math.cos(theta) * 58;
         const y0 = cy + 16 + Math.sin(theta) * 22;
@@ -642,8 +673,11 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
       }
     };
 
-    renderDie(0);
-    return () => window.cancelAnimationFrame(animId);
+    renderDie();
+    return () => {
+      window.cancelAnimationFrame(animId);
+      io.disconnect();
+    };
   }, [isDark, paused, Boolean(latest)]);
 
   return (
@@ -1074,7 +1108,7 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
                   <>
                     <div className="flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#2C1F12] pb-1.5 gap-2">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-[#0284C7] dark:text-[#FF8A00] truncate">
-                        ◆ FELDMAN MATRIX // LIVE CORE &amp; PROCESS MAP
+                        ◆ MONEY CORE MATRIX // LIVE CORE &amp; PROCESS MAP
                       </span>
                       <span className="text-[10px] text-[#475569] dark:text-[#9E8264] tabular-nums truncate max-w-[160px]">
                         {activeHover ? activeHover.label : `${latest.cpu.cores.length}C · ${usedRamSlots}/32 RAM`}

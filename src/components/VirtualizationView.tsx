@@ -23,6 +23,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useToast } from '../lib/ToastContext';
+import { useTelemetryStore } from '../lib/TelemetryContext';
 import type {
   HyperVHostStatus,
   HyperVSetupResult,
@@ -111,10 +112,11 @@ export function VirtualizationView({
 }: VirtualizationViewProps) {
   const { mPath, mIp } = usePrivacy();
   const { pushToast } = useToast();
+  const telemetry = useTelemetryStore();
   const [activeTab, setActiveTab] = useState<VirtTab>('wsl');
 
-  // WSL2 state
-  const [wsl, setWsl] = useState<WslOverview | null>(null);
+  // WSL2 state — pre-hydrated from background telemetry store
+  const [wsl, setWsl] = useState<WslOverview | null>(() => telemetry.wslOverview);
   const [loadingWsl, setLoadingWsl] = useState(false);
   const [confirmWslAction, setConfirmWslAction] = useState<string | null>(null);
   const [wslConfig, setWslConfig] = useState<WslConfigSettings | null>(null);
@@ -131,14 +133,16 @@ export function VirtualizationView({
   const [wslInstallResult, setWslInstallResult] = useState<WslInstallResult | null>(null);
   const [copiedWslCmd, setCopiedWslCmd] = useState(false);
 
-  // VMs state
-  const [vmOverview, setVmOverview] = useState<VmOverview | null>(null);
+  // VMs state — pre-hydrated from background telemetry store
+  const [vmOverview, setVmOverview] = useState<VmOverview | null>(() => telemetry.vmOverview);
   const [loadingVms, setLoadingVms] = useState(false);
   const [confirmVmAction, setConfirmVmAction] = useState<string | null>(null);
   const [snapNames, setSnapNames] = useState<Record<string, string>>({});
 
   // Hyper-V Service Auto-Installer & Host Configurator state
-  const [hyperVStatus, setHyperVStatus] = useState<HyperVHostStatus | null>(null);
+  const [hyperVStatus, setHyperVStatus] = useState<HyperVHostStatus | null>(
+    () => telemetry.vmOverview?.hyperVStatus ?? null
+  );
   const [hvEnableFeature, setHvEnableFeature] = useState(true);
   const [hvIncludeHomeDism, setHvIncludeHomeDism] = useState(false);
   const [hvEnsureVmms, setHvEnsureVmms] = useState(true);
@@ -183,6 +187,21 @@ export function VirtualizationView({
 
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
+  useEffect(() => {
+    if (telemetry.wslOverview) {
+      setWsl(telemetry.wslOverview);
+    }
+  }, [telemetry.wslOverview]);
+
+  useEffect(() => {
+    if (telemetry.vmOverview) {
+      setVmOverview(telemetry.vmOverview);
+      if (telemetry.vmOverview.hyperVStatus) {
+        setHyperVStatus(telemetry.vmOverview.hyperVStatus);
+      }
+    }
+  }, [telemetry.vmOverview]);
+
   const loadWsl = useCallback(async () => {
     setLoadingWsl(true);
     try {
@@ -218,8 +237,10 @@ export function VirtualizationView({
 
   useEffect(() => {
     loadWsl();
-    loadVms();
-  }, [loadWsl, loadVms]);
+    if (!telemetry.vmOverview) {
+      loadVms();
+    }
+  }, [loadWsl, loadVms, telemetry.vmOverview]);
 
   async function handleSaveWslConfig(e: React.FormEvent) {
     e.preventDefault();

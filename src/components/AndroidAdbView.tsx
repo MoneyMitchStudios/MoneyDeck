@@ -25,6 +25,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useToast } from '../lib/ToastContext';
+import { useTelemetryStore } from '../lib/TelemetryContext';
 import type {
   AdbCommandResult,
   AdbDeviceFileEntry,
@@ -78,10 +79,13 @@ export function AndroidAdbView({
 }: AndroidAdbViewProps) {
   const { mSerial, mPath, mText } = usePrivacy();
   const { pushToast } = useToast();
+  const telemetry = useTelemetryStore();
   const [activeTab, setActiveTab] = useState<AdbTab>('terminal-ai');
-  const [overview, setOverview] = useState<AdbOverview | null>(null);
-  const [selectedSerial, setSelectedSerial] = useState<string>('');
-  const [loading, setLoading] = useState(true);
+  const [overview, setOverview] = useState<AdbOverview | null>(() => telemetry.adbOverview);
+  const [selectedSerial, setSelectedSerial] = useState<string>(
+    () => telemetry.adbOverview?.devices[0]?.serial ?? ''
+  );
+  const [loading, setLoading] = useState(() => !telemetry.adbOverview);
   const [statusBanner, setStatusBanner] = useState<{ tone: 'ok' | 'err'; text: string } | null>(
     null
   );
@@ -154,6 +158,18 @@ export function AndroidAdbView({
   const [pushLocalRelPath, setPushLocalRelPath] = useState('');
   const [transferringFile, setTransferringFile] = useState(false);
   const [pendingRebootMode, setPendingRebootMode] = useState<'system' | 'recovery' | 'bootloader' | null>(null);
+
+  useEffect(() => {
+    if (telemetry.adbOverview) {
+      setOverview(telemetry.adbOverview);
+      setLoading(false);
+      if (telemetry.adbOverview.devices.length === 0) {
+        setSelectedSerial('');
+      } else if (!telemetry.adbOverview.devices.some((d) => d.serial === selectedSerial)) {
+        setSelectedSerial(telemetry.adbOverview.devices[0].serial);
+      }
+    }
+  }, [telemetry.adbOverview, selectedSerial]);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -238,8 +254,10 @@ export function AndroidAdbView({
   );
 
   useEffect(() => {
-    loadOverview();
-  }, [loadOverview]);
+    if (!telemetry.adbOverview) {
+      loadOverview();
+    }
+  }, [loadOverview, telemetry.adbOverview]);
 
   useEffect(() => {
     if (selectedSerial) {

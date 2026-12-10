@@ -15,6 +15,7 @@ import { api, ApiError } from '../lib/api';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useToast } from '../lib/ToastContext';
 import { AppAccessView } from './AppAccessView';
+import { PcHardeningPanel } from './PcHardeningPanel';
 import { ZeroTrustSecurityPanel } from './ZeroTrustSecurityPanel';
 import type {
   AppPermission,
@@ -26,7 +27,12 @@ import type {
   PolicyEvaluation,
 } from '../types/moneydeck';
 
-export type SecuritySubTab = 'zero-trust' | 'app-access' | 'audit-ledger' | 'command-rules';
+export type SecuritySubTab =
+  | 'zero-trust'
+  | 'pc-hardening'
+  | 'app-access'
+  | 'audit-ledger'
+  | 'command-rules';
 
 interface SecurityCenterViewProps {
   token: string;
@@ -256,6 +262,7 @@ export function SecurityCenterView({
         {(
           [
             { id: 'zero-trust', label: 'Zero-Trust Fortress & DLP', icon: ShieldAlert },
+            { id: 'pc-hardening', label: 'PC Hardening & RDP Manager', icon: Lock },
             { id: 'app-access', label: `App Access & Policies (${apps.length})`, icon: Shield },
             { id: 'command-rules', label: 'Command Allow/Denylist & Auto-Lock', icon: Lock },
             { id: 'audit-ledger', label: `SHA-256 Audit Ledger (${auditEntries.length})`, icon: Search },
@@ -294,6 +301,10 @@ export function SecurityCenterView({
           onPoliciesUpdated={onPoliciesUpdated}
           onRefreshAudit={onRefreshAudit}
         />
+      )}
+
+      {activeTab === 'pc-hardening' && (
+        <PcHardeningPanel token={token} onRefreshAudit={onRefreshAudit} />
       )}
 
       {activeTab === 'app-access' && (

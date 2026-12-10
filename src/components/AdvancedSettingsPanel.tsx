@@ -340,34 +340,10 @@ export function AdvancedSettingsPanel({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <label htmlFor="set-denylist" className="block text-[11px] font-semibold text-[#B91C1C] dark:text-[#F85149]">
-                  Custom Denylist Patterns (One per line — always blocked)
-                </label>
-                <textarea
-                  id="set-denylist"
-                  rows={3}
-                  value={denylistText}
-                  onChange={(e) => setDenylistText(e.target.value)}
-                  placeholder="reg delete&#10;diskpart&#10;cipher /w"
-                  className="w-full tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#07090B] px-3 py-2 text-xs"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label htmlFor="set-allowlist" className="block text-[11px] font-semibold text-[#1E6F3C] dark:text-[#3FB950]">
-                  Custom Allowlist Command Heads (Safe-Allowlist bypass)
-                </label>
-                <textarea
-                  id="set-allowlist"
-                  rows={3}
-                  value={allowlistText}
-                  onChange={(e) => setAllowlistText(e.target.value)}
-                  placeholder="my-status-cli&#10;get-netadapter"
-                  className="w-full tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#07090B] px-3 py-2 text-xs"
-                />
-              </div>
+            <div className="p-3 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0B0F13] text-xs text-[#475569] dark:text-[#8B98A5]">
+              <strong className="text-[#111820] dark:text-[#E6EDF3]">Command Guardrails (Denylist &amp; Allowlist):</strong>{' '}
+              Custom blocked patterns ({settings.customDenylist.length}) and safe-allowlist command heads ({settings.customAllowlist.length}) are managed exclusively inside{' '}
+              <strong className="text-[#1E6F3C] dark:text-[#3FB950]">[15] Zero-Trust &amp; Policies → Command Guardrails</strong>.
             </div>
           </div>
         </section>

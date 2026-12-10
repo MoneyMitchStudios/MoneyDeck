@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Crosshair, Pause, Play, Radio, ShieldAlert, Wifi } from 'lucide-react';
 import { useIsDarkTheme } from '../lib/useIsDarkTheme';
 import { usePrivacy } from '../lib/PrivacyContext';
+import { lerpScalar } from '../lib/telemetryMath';
 import {
   buildAviationRadarTargets,
   computePhosphorAlpha,
@@ -286,7 +287,7 @@ export function AviationWifiRadar({
     return off;
   };
 
-  // Smooth ~30fps Aviation Sweep Animation Loop with Visibility Pause
+  // Locked 60fps Aviation Sweep Animation Loop with Lerp Target Radius & Off-Screen Visibility Pause
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -295,8 +296,10 @@ export function AviationWifiRadar({
 
     let animId = 0;
     let lastTs = 0;
+    let isCanvasVisible = true;
     let size = 320;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const smoothedRadiusMap = new Map<string, number>();
 
     const syncSize = () => {
       const box = scopeBoxRef.current;
@@ -319,10 +322,19 @@ export function AviationWifiRadar({
       ro.observe(scopeBoxRef.current);
     }
 
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) isCanvasVisible = entry.isIntersecting;
+      },
+      { threshold: 0.05 }
+    );
+    io.observe(canvas);
+
     const drawFrame = (now: number, advance: boolean) => {
       const st = stateRef.current;
-      if (advance && !st.paused && !document.hidden) {
-        const dtSec = lastTs ? Math.min(0.1, (now - lastTs) / 1000) : 0.033;
+      if (advance && !st.paused && !document.hidden && isCanvasVisible) {
+        const dtSec = lastTs ? Math.min(0.1, (now - lastTs) / 1000) : 0.0167;
         const radPerSec = (st.rpm / 60) * Math.PI * 2;
         sweepAngleRef.current = (sweepAngleRef.current + radPerSec * dtSec) % (Math.PI * 2);
       }
@@ -364,9 +376,13 @@ export function AviationWifiRadar({
       ctx.lineWidth = 1.8;
       ctx.stroke();
 
-      // Plot ONLY real Wi-Fi AP targets with phosphor persistence & ATC brackets
+      // Plot ONLY real Wi-Fi AP targets with 60fps interpolated radius, phosphor persistence & ATC brackets
       for (const t of st.targets) {
-        const r = outerR * t.normalizedRadius;
+        const prevR = smoothedRadiusMap.get(t.id) ?? t.normalizedRadius;
+        const smoothNormR = lerpScalar(prevR, t.normalizedRadius, 0.16, 0.001);
+        smoothedRadiusMap.set(t.id, smoothNormR);
+
+        const r = outerR * smoothNormR;
         const tx = cx + Math.cos(t.angleRad) * r;
         const ty = cy + Math.sin(t.angleRad) * r;
         const alpha = st.paused ? 0.92 : computePhosphorAlpha(t.angleRad, sweep);
@@ -448,7 +464,7 @@ export function AviationWifiRadar({
     };
 
     const tick = (now: number) => {
-      if (!lastTs || now - lastTs >= 40) {
+      if (!document.hidden && isCanvasVisible) {
         drawFrame(now, !stateRef.current.paused);
         lastTs = now;
       }
@@ -468,6 +484,7 @@ export function AviationWifiRadar({
     return () => {
       window.cancelAnimationFrame(animId);
       ro.disconnect();
+      io.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
