@@ -1,0 +1,6 @@
+{
+  "name": "MoneyDeck",
+  "description": "A secured local-first web workbench with PowerShell access, Gemini programming assistance, granular app permissions, and multi-agent orchestration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

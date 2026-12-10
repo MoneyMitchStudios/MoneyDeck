@@ -1,0 +1,493 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    background-color: #EEF2F6;
+    color: #0F172A;
+  }
+
+  .dark body {
+    background-color: #060608;
+    color: #F4E6D4;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+    letter-spacing: 0.03em;
+  }
+
+  code, pre, kbd, samp {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Feldman Mesh Tactical HUD Pane Framing */
+.tui-pane {
+  border-radius: 2px;
+  position: relative;
+}
+
+/* ============================================================================
+   PAPER WHITE LIGHT MODE (Minimalist Light Gray + Crisp Light Blue Accent)
+   Mirrors the architectural precision of Dark HUD with high WCAG contrast.
+   ============================================================================ */
+.theme-paper .hud-reticle,
+.theme-paper section.tui-pane {
+  position: relative;
+  background-color: #FFFFFF;
+  border-color: #CBD5E1;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.theme-paper .hud-reticle::before,
+.theme-paper .hud-reticle::after,
+.theme-paper section.tui-pane::before,
+.theme-paper section.tui-pane::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  pointer-events: none;
+  border-color: #38BDF8;
+  opacity: 0.9;
+  z-index: 2;
+}
+
+.theme-paper .hud-reticle::before,
+.theme-paper section.tui-pane::before {
+  top: -1px;
+  left: -1px;
+  border-top: 1.5px solid #38BDF8;
+  border-left: 1.5px solid #38BDF8;
+}
+
+.theme-paper .hud-reticle::after,
+.theme-paper section.tui-pane::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 1.5px solid #38BDF8;
+  border-right: 1.5px solid #38BDF8;
+}
+
+/* Minimalist Light Gray Architectural Grid Backdrop */
+.theme-paper .feldman-grid-bg {
+  background-color: #EEF2F6;
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.18) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.18) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+/* Harmonize secondary light-gray surfaces across all 20+ views */
+.theme-paper .bg-\[\#F4F5F2\] {
+  background-color: #EEF2F6;
+}
+
+.theme-paper .bg-\[\#EAECE8\],
+.theme-paper .bg-\[\#F1F3EF\] {
+  background-color: #F1F5F9;
+}
+
+.theme-paper .bg-\[\#FAFBF9\] {
+  background-color: #F8FAFC;
+}
+
+.theme-paper .border-\[\#CBD2D9\] {
+  border-color: #CBD5E1;
+}
+
+/* Primary Buttons in Paper White -> Modern Sky / Azure Light Blue */
+.theme-paper .bg-\[\#1E6F3C\],
+.theme-paper .bg-\[\#238636\],
+.theme-paper .bg-\[\#1D4ED8\],
+.theme-paper .bg-\[\#111820\],
+.theme-paper .bg-\[\#C85A00\] {
+  background-color: #0284C7;
+  border-color: #0284C7;
+  color: #FFFFFF;
+}
+
+.theme-paper .bg-\[\#1E6F3C\]:hover,
+.theme-paper .bg-\[\#238636\]:hover,
+.theme-paper .bg-\[\#1D4ED8\]:hover,
+.theme-paper .bg-\[\#111820\]:hover,
+.theme-paper .bg-\[\#C85A00\]:hover {
+  background-color: #0369A1;
+  border-color: #0369A1;
+}
+
+/* Accent Text & Borders in Paper White -> Accessible Sky/Azure Blue */
+.theme-paper .text-\[\#1E6F3C\],
+.theme-paper .text-\[\#1D4ED8\] {
+  color: #0284C7;
+}
+
+.theme-paper .border-\[\#1E6F3C\],
+.theme-paper .border-\[\#1D4ED8\],
+.theme-paper .border-\[\#111820\] {
+  border-color: #0284C7;
+}
+
+.theme-paper .border-\[\#FF8A00\],
+.theme-paper .border-\[\#FF8A00\]\/60,
+.theme-paper .border-\[\#FF8A00\]\/50 {
+  border-color: #38BDF8;
+}
+
+.theme-paper .bg-\[\#FFFBEB\].border-\[\#FF8A00\],
+.theme-paper .bg-\[\#FFFBEB\].border-\[\#FF8A00\]\/60,
+.theme-paper .bg-\[\#FFFBEB\].border-\[\#FF8A00\]\/50 {
+  background-color: #F0F9FF;
+  color: #0369A1;
+}
+
+.theme-paper .bg-\[\#FFFBEB\].border-\[\#FF8A00\]\/60 .text-\[\#B45309\],
+.theme-paper .bg-\[\#FFFBEB\].border-\[\#FF8A00\]\/50 .text-\[\#B45309\],
+.theme-paper .border-\[\#FF8A00\]\/60 .text-\[\#B45309\],
+.theme-paper .border-\[\#FF8A00\].text-\[\#B45309\] {
+  color: #0369A1;
+}
+
+.theme-paper .hover\:border-\[\#1E6F3C\]:hover,
+.theme-paper .hover\:border-\[\#3FB950\]:hover,
+.theme-paper .hover\:border-\[\#58A6FF\]:hover,
+.theme-paper .hover\:border-\[\#1D4ED8\]:hover,
+.theme-paper .focus\:border-\[\#1E6F3C\]:focus,
+.theme-paper .focus\:border-\[\#58A6FF\]:focus,
+.theme-paper .focus\:border-\[\#1D4ED8\]:focus {
+  border-color: #0284C7;
+}
+
+.theme-paper .hover\:text-\[\#1E6F3C\]:hover,
+.theme-paper .hover\:text-\[\#3FB950\]:hover,
+.theme-paper .hover\:text-\[\#58A6FF\]:hover {
+  color: #0284C7;
+}
+
+.theme-paper .hover\:bg-\[\#EAECE8\]:hover,
+.theme-paper .hover\:bg-\[\#FF8A00\]\/10:hover {
+  background-color: #E0F2FE;
+}
+
+.theme-paper .accent-\[\#1E6F3C\] {
+  accent-color: #0284C7;
+}
+
+/* Light Minimalist Terminal & Code Wells (replaces harsh pitch-black boxes in Paper White) */
+.theme-paper .bg-\[\#07090B\] {
+  background-color: #F4F7FB;
+  color: #0F172A;
+  border-color: #CBD5E1;
+}
+
+.theme-paper .bg-\[\#07090B\] .text-\[\#E6EDF3\],
+.theme-paper .bg-\[\#07090B\] .text-\[\#C9D1D9\],
+.theme-paper .bg-\[\#07090B\].text-\[\#E6EDF3\],
+.theme-paper .bg-\[\#07090B\].text-\[\#C9D1D9\] {
+  color: #0F172A;
+}
+
+.theme-paper .bg-\[\#07090B\] .text-\[\#8B98A5\],
+.theme-paper .bg-\[\#07090B\] .text-\[\#6E7B88\],
+.theme-paper .bg-\[\#07090B\].text-\[\#8B98A5\] {
+  color: #475569;
+}
+
+.theme-paper .bg-\[\#07090B\] .text-\[\#3FB950\],
+.theme-paper .bg-\[\#07090B\].text-\[\#3FB950\],
+.theme-paper .bg-\[\#07090B\] .text-\[\#58A6FF\],
+.theme-paper .bg-\[\#07090B\].text-\[\#58A6FF\] {
+  color: #0284C7;
+}
+
+.theme-paper .bg-\[\#07090B\] .text-\[\#D29922\] {
+  color: #B45309;
+}
+
+.theme-paper .bg-\[\#07090B\] .text-\[\#F85149\] {
+  color: #DC2626;
+}
+
+.theme-paper .bg-\[\#07090B\] .border-\[\#1E262E\],
+.theme-paper .bg-\[\#07090B\] .border-\[\#263038\],
+.theme-paper .bg-\[\#07090B\].border-\[\#263038\],
+.theme-paper .bg-\[\#07090B\] .border-\[\#303B46\] {
+  border-color: #CBD5E1;
+}
+
+.theme-paper .bg-\[\#07090B\] .hover\:bg-\[\#161D24\]:hover {
+  background-color: #E0F2FE;
+}
+
+.theme-paper .bg-\[\#07090B\] .divide-\[\#161D24\] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #E2E8F0;
+}
+
+/* Soft light-blue success / info banners in Paper White */
+.theme-paper .bg-\[\#ECFDF5\] {
+  background-color: #F0F9FF;
+  border-color: #BAE6FD;
+}
+
+/* ============================================================================
+   FELDMAN AMBER DARK HUD MODE
+   ============================================================================ */
+.dark .hud-reticle,
+.dark.theme-feldman section.tui-pane,
+.dark.theme-feldman aside .tui-pane {
+  position: relative;
+  background-color: #0B0A09;
+  border: 1px solid #2C1F12;
+  box-shadow: inset 0 0 24px rgba(255, 138, 0, 0.035);
+}
+
+.dark .hud-reticle::before,
+.dark .hud-reticle::after,
+.dark.theme-feldman section.tui-pane::before,
+.dark.theme-feldman section.tui-pane::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  pointer-events: none;
+  border-color: #FF8A00;
+  opacity: 0.8;
+  z-index: 2;
+}
+
+.dark .hud-reticle::before,
+.dark.theme-feldman section.tui-pane::before {
+  top: -1px;
+  left: -1px;
+  border-top: 1.5px solid #FF8A00;
+  border-left: 1.5px solid #FF8A00;
+}
+
+.dark .hud-reticle::after,
+.dark.theme-feldman section.tui-pane::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 1.5px solid #FF8A00;
+  border-right: 1.5px solid #FF8A00;
+}
+
+/* Tactical CRT / Grid Backdrop */
+.dark .feldman-grid-bg {
+  background-color: #050507;
+  background-image:
+    linear-gradient(to right, rgba(255, 138, 0, 0.038) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 138, 0, 0.038) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+/* Amber HUD Theme Remapping for all existing dark & utility classes in Feldman Amber mode */
+.dark.theme-feldman .dark\:bg-\[\#0A0D0F\],
+.dark.theme-feldman .bg-\[\#07090B\],
+.dark.theme-feldman .dark\:bg-\[\#07090B\],
+.dark.theme-feldman .dark\:bg-\[\#0B0F13\] {
+  background-color: #050507 !important;
+}
+
+.dark.theme-feldman .dark\:bg-\[\#101418\] {
+  background-color: #0B0A09 !important;
+}
+
+.dark.theme-feldman .dark\:bg-\[\#161D24\],
+.dark.theme-feldman .dark\:bg-\[\#0D1115\],
+.dark.theme-feldman .dark\:bg-\[\#1E293B\],
+.dark.theme-feldman .dark\:bg-\[\#0B1520\],
+.dark.theme-feldman .dark\:bg-\[\#0C1929\],
+.dark.theme-feldman .dark\:bg-\[\#0D1A2B\],
+.dark.theme-feldman .dark\:bg-\[\#111C2D\],
+.dark.theme-feldman .dark\:bg-\[\#111D2C\],
+.dark.theme-feldman .dark\:bg-\[\#0F2417\],
+.dark.theme-feldman .dark\:bg-\[\#112418\] {
+  background-color: #140F0A !important;
+}
+
+.dark.theme-feldman .dark\:bg-\[\#1D262E\] {
+  background-color: #21170E !important;
+}
+
+.dark.theme-feldman .dark\:border-\[\#263038\],
+.dark.theme-feldman .border-\[\#263038\],
+.dark.theme-feldman .dark\:border-\[\#1E2730\],
+.dark.theme-feldman .dark\:border-\[\#1D262E\],
+.dark.theme-feldman .dark\:border-\[\#303B46\],
+.dark.theme-feldman .border-\[\#303B46\] {
+  border-color: #2C1F12 !important;
+}
+
+.dark.theme-feldman .dark\:divide-\[\#1D262E\] > :not([hidden]) ~ :not([hidden]),
+.dark.theme-feldman .dark\:divide-\[\#263038\] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #261A0F !important;
+}
+
+/* Primary action buttons: convert all blue/green buttons into glowing Tactical Amber buttons */
+.dark.theme-feldman .bg-\[\#1D4ED8\],
+.dark.theme-feldman .dark\:bg-\[\#1F6FEB\],
+.dark.theme-feldman .dark\:bg-\[\#238636\],
+.dark.theme-feldman .bg-\[\#238636\],
+.dark.theme-feldman .bg-\[\#1E6F3C\] {
+  background-color: #C85A00 !important;
+  border-color: #FF8A00 !important;
+  color: #FFF7ED !important;
+}
+
+.dark.theme-feldman .bg-\[\#1D4ED8\]:hover,
+.dark.theme-feldman .dark\:bg-\[\#1F6FEB\]:hover,
+.dark.theme-feldman .dark\:bg-\[\#238636\]:hover,
+.dark.theme-feldman .bg-\[\#1E6F3C\]:hover {
+  background-color: #E06600 !important;
+}
+
+/* Text accents (all blue/green/cyan accents -> Tactical Amber) */
+.dark.theme-feldman .dark\:text-\[\#3FB950\],
+.dark.theme-feldman .text-\[\#3FB950\],
+.dark.theme-feldman .dark\:text-\[\#58A6FF\],
+.dark.theme-feldman .text-\[\#58A6FF\],
+.dark.theme-feldman .text-\[\#1D4ED8\],
+.dark.theme-feldman .text-\[\#1E6F3C\] {
+  color: #FF8A00 !important;
+}
+
+.dark.theme-feldman .dark\:text-\[\#D29922\],
+.dark.theme-feldman .text-\[\#D29922\] {
+  color: #FFC145 !important;
+}
+
+/* Borders & opacity borders */
+.dark.theme-feldman .dark\:border-\[\#3FB950\],
+.dark.theme-feldman .border-\[\#3FB950\],
+.dark.theme-feldman .dark\:border-\[\#58A6FF\],
+.dark.theme-feldman .border-\[\#58A6FF\],
+.dark.theme-feldman .border-\[\#1D4ED8\],
+.dark.theme-feldman .border-\[\#1E6F3C\],
+.dark.theme-feldman .border-\[\#58A6FF\]\/40,
+.dark.theme-feldman .border-\[\#58A6FF\]\/50,
+.dark.theme-feldman .border-\[\#58A6FF\]\/60,
+.dark.theme-feldman .dark\:border-\[\#58A6FF\]\/50,
+.dark.theme-feldman .dark\:border-\[\#58A6FF\]\/60,
+.dark.theme-feldman .border-\[\#3FB950\]\/40,
+.dark.theme-feldman .border-\[\#3FB950\]\/50,
+.dark.theme-feldman .dark\:border-\[\#3FB950\]\/50 {
+  border-color: rgba(255, 138, 0, 0.72) !important;
+}
+
+/* Hover & focus border/bg/text states */
+.dark.theme-feldman .hover\:border-\[\#58A6FF\]:hover,
+.dark.theme-feldman .dark\:hover\:border-\[\#58A6FF\]:hover,
+.dark.theme-feldman .hover\:border-\[\#3FB950\]:hover,
+.dark.theme-feldman .dark\:hover\:border-\[\#3FB950\]:hover,
+.dark.theme-feldman .hover\:border-\[\#1D4ED8\]:hover,
+.dark.theme-feldman .hover\:border-\[\#1E6F3C\]:hover,
+.dark.theme-feldman .focus\:border-\[\#58A6FF\]:focus,
+.dark.theme-feldman .dark\:focus\:border-\[\#58A6FF\]:focus,
+.dark.theme-feldman .focus\:border-\[\#1D4ED8\]:focus,
+.dark.theme-feldman .focus\:border-\[\#1E6F3C\]:focus,
+.dark.theme-feldman .dark\:focus\:border-\[\#3FB950\]:focus {
+  border-color: #FF8A00 !important;
+}
+
+.dark.theme-feldman .hover\:text-\[\#58A6FF\]:hover,
+.dark.theme-feldman .hover\:text-\[\#3FB950\]:hover,
+.dark.theme-feldman .dark\:hover\:text-\[\#3FB950\]:hover,
+.dark.theme-feldman .hover\:text-\[\#1E6F3C\]:hover {
+  color: #FF8A00 !important;
+}
+
+.dark.theme-feldman .hover\:bg-\[\#3FB950\]\/10:hover,
+.dark.theme-feldman .dark\:hover\:bg-\[\#161D24\]:hover,
+.dark.theme-feldman .hover\:bg-\[\#161D24\]:hover {
+  background-color: rgba(255, 138, 0, 0.12) !important;
+}
+
+.dark.theme-feldman .dark\:bg-\[\#3FB950\],
+.dark.theme-feldman .bg-\[\#3FB950\] {
+  background-color: #FF8A00 !important;
+}
+
+.dark.theme-feldman .dark\:bg-\[\#58A6FF\],
+.dark.theme-feldman .bg-\[\#58A6FF\] {
+  background-color: #FF6B00 !important;
+}
+
+.dark.theme-feldman .dark\:bg-\[\#D29922\],
+.dark.theme-feldman .bg-\[\#D29922\] {
+  background-color: #FFB020 !important;
+}
+
+.dark.theme-feldman .dark\:text-\[\#E6EDF3\],
+.dark.theme-feldman .text-\[\#E6EDF3\],
+.dark.theme-feldman .dark\:text-\[\#C9D1D9\] {
+  color: #F5E7D6 !important;
+}
+
+.dark.theme-feldman .dark\:text-\[\#8B98A5\],
+.dark.theme-feldman .text-\[\#8B98A5\],
+.dark.theme-feldman .dark\:text-\[\#6E7B88\],
+.dark.theme-feldman .dark\:text-\[\#4B5865\] {
+  color: #9E8264 !important;
+}
+
+.dark.theme-feldman .dark\:text-\[\#212B33\],
+.dark.theme-feldman .dark\:text-\[\#1D262E\] {
+  color: #2C1F12 !important;
+}
+
+.dark.theme-feldman .accent-\[\#1E6F3C\],
+.dark.theme-feldman .dark\:accent-\[\#3FB950\] {
+  accent-color: #FF8A00 !important;
+}
+
+/* Terminal scrollbars */
+.console-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.console-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.console-scroll::-webkit-scrollbar-thumb {
+  background: rgba(2, 132, 199, 0.28);
+  border-radius: 0;
+}
+
+.console-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(2, 132, 199, 0.52);
+}
+
+.dark .console-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 138, 0, 0.3);
+}
+
+.dark .console-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 138, 0, 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
