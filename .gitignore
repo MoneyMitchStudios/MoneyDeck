@@ -12,3 +12,6 @@ coverage/
 .playwright-cli/
 logs/
 models/
+moneydeck-local-iis-install.zip
+public/moneydeck-local-iis-install.zip
+
