@@ -7,6 +7,7 @@ import type {
   AuditEntry,
   ExecutionMode,
   NetworkRadarOverview,
+  ReasoningPreset,
   ResourceSnapshot,
   SavedScript,
   ScheduledJob,
@@ -75,6 +76,9 @@ export interface SubdeckTelemetryInput {
   radarOverview: NetworkRadarOverview | null;
   adbOverview: AdbOverview | null;
   maskedHost: string;
+  reasoningPreset?: ReasoningPreset;
+  managedServersTotal?: number;
+  managedServersOnline?: number;
 }
 
 function clampPct(n: number): number {
@@ -129,6 +133,9 @@ export function buildSubdeckVisualModel(input: SubdeckTelemetryInput): SubdeckVi
     radarOverview,
     adbOverview,
     maskedHost,
+    reasoningPreset = 'balanced',
+    managedServersTotal = 0,
+    managedServersOnline = 0,
   } = input;
 
   const cpuPct = clampPct(
@@ -332,12 +339,16 @@ export function buildSubdeckVisualModel(input: SubdeckTelemetryInput): SubdeckVi
           { label: 'PROVIDERS', value: `${enabledConns}/${connections.length}`, pct: connPct },
           { label: 'REQUESTS', value: `${totalReqs}`, pct: clampPct(totalReqs * 10) },
           { label: 'EST TOKENS', value: formatCompactNum(totalToks), pct: clampPct((totalToks / 50000) * 100) },
-          { label: 'AVG LATENCY', value: `${avgAiMs} ms`, pct: clampPct((avgAiMs / 3000) * 100) },
+          {
+            label: 'DEPTH / LAT',
+            value: `${reasoningPreset.toUpperCase()} · ${avgAiMs}ms`,
+            pct: reasoningPreset === 'max' ? 100 : reasoningPreset === 'deep' ? 80 : reasoningPreset === 'balanced' ? 55 : 30,
+          },
         ],
-        matrixTitle: `AI ROUTER & TOKENS (${enabledConns} LIVE)`,
+        matrixTitle: `AI ROUTER & ${reasoningPreset.toUpperCase()} AUDIT (${enabledConns} LIVE)`,
         matrixRightTag: `${formatCompactNum(totalToks)} TOK`,
         cells: [...connCells, ...reqCells],
-        footerLeft: `REQUESTS: ${totalReqs}`,
+        footerLeft: `REQUESTS: ${totalReqs} · ${reasoningPreset.toUpperCase()}`,
         footerRight: avgAiMs > 0 ? `AVG ${avgAiMs} MS` : `${enabledConns} PROVIDERS`,
       };
     }
@@ -568,24 +579,33 @@ export function buildSubdeckVisualModel(input: SubdeckTelemetryInput): SubdeckVi
             : 'Socket capacity',
       }));
 
+      const fleetPct =
+        managedServersTotal > 0
+          ? clampPct((managedServersOnline / managedServersTotal) * 100)
+          : 0;
+
       return {
         canvasMode: 'net-throughput',
-        gaugePct: aps.length > 0 ? bestSignal : socketGauge,
-        gaugeLabel: aps.length > 0 ? 'RF LINK' : 'SOCKETS',
+        gaugePct: aps.length > 0 ? bestSignal : managedServersTotal > 0 ? fleetPct : socketGauge,
+        gaugeLabel: aps.length > 0 ? 'RF LINK' : managedServersTotal > 0 ? 'FLEET' : 'SOCKETS',
         bars: [
           { label: 'WI-FI APs', value: `${aps.length} APs`, pct: clampPct(aps.length * 12) },
           { label: 'LAN HOSTS', value: `${lan.length} ARP`, pct: clampPct(lan.length * 12) },
-          { label: 'TCP SOCKETS', value: `${sockets.length}`, pct: socketGauge },
+          {
+            label: 'SERVERS',
+            value: `${managedServersOnline}/${managedServersTotal} ON`,
+            pct: fleetPct,
+          },
           {
             label: 'NET I/O',
             value: formatRateCompact(rxBps + txBps),
             pct: clampPct(((rxBps + txBps) / (512 * 1024)) * 100),
           },
         ],
-        matrixTitle: `RF & SOCKET TELEMETRY (${sockets.length} SOCK)`,
-        matrixRightTag: `${aps.length} AP · ${lan.length} LAN`,
+        matrixTitle: `RF, FLEET & SOCKETS (${sockets.length})`,
+        matrixRightTag: `${managedServersOnline}/${managedServersTotal} SRV · ${lan.length} LAN`,
         cells: [...rfCells, ...sockCells],
-        footerLeft: `RX ${formatRateCompact(rxBps)}`,
+        footerLeft: `RX ${formatRateCompact(rxBps)} · ${aps.length} AP`,
         footerRight: `TX ${formatRateCompact(txBps)}`,
       };
     }
@@ -647,25 +667,28 @@ export function buildSubdeckVisualModel(input: SubdeckTelemetryInput): SubdeckVi
         return { level: 'dim', tooltip: `WinGet / WUA Catalog Slot #${i + 1}` };
       });
       const sourceCells: SubdeckMatrixCell[] = Array.from({ length: 16 }, (_, i) => ({
-        level: i < 8 ? 'ok' : 'idle',
-        tooltip: i < 8 ? 'WinGet / winget.run v2 / WUA COM active channel' : 'Standby mirror slot',
+        level: i < 12 ? 'ok' : 'idle',
+        tooltip:
+          i < 12
+            ? 'Detected Host Devices · Intel DSA · NVIDIA WHQL · MS Catalog · WinGet · Choco · Scoop'
+            : 'Standby mirror slot',
       }));
 
       return {
         canvasMode: 'win-updates',
         gaugePct: policyScore,
-        gaugeLabel: 'UPDATE SYNC',
+        gaugeLabel: 'HW SYNC',
         bars: [
           { label: 'HOST CPU', value: `${cpuPct}%`, pct: cpuPct },
           { label: 'HOST RAM', value: `${ramPct}%`, pct: ramPct },
           { label: 'OS VOLUME', value: primaryDisk ? `${diskPct}%` : '—', pct: diskPct },
-          { label: 'SOURCES', value: 'WINGET+WUA', pct: 100 },
+          { label: 'HW FEEDS', value: 'MULTI-GPU+7', pct: 100 },
         ],
-        matrixTitle: `DRIVERS & PACKAGES (${coreCount} CORES)`,
-        matrixRightTag: 'WINGET.RUN',
+        matrixTitle: `INSTALLED DRIVERS & HW MATCH (${coreCount}C)`,
+        matrixRightTag: 'HW-ONLY SYNC',
         cells: [...coreCells, ...sourceCells],
         footerLeft: `HOST: ${maskedHost}`,
-        footerRight: `${cpuPct}% CPU · WUA + WINGET`,
+        footerRight: `MULTI-GPU · 7+ FEEDS`,
       };
     }
 
@@ -763,13 +786,13 @@ export function buildSubdeckVisualModel(input: SubdeckTelemetryInput): SubdeckVi
           { label: 'CPU LOAD', value: `${cpuPct}%`, pct: cpuPct },
           { label: 'HOST RAM', value: `${ramPct}%`, pct: ramPct },
           { label: 'GPU ENGINE', value: gpuLabel, pct: resourceSnap?.gpu?.available ? gpuPct : 50 },
-          { label: 'SCHEDULER', value: 'HAGS+MMCSS', pct: 100 },
+          { label: 'ROLLBACK', value: 'AUTO .PS1', pct: 100 },
         ],
-        matrixTitle: `FPS & GPU PIPELINE (${coreCount} CORES)`,
-        matrixRightTag: 'NV + AMD',
+        matrixTitle: `FPS, GPU & AUTO-VAULT (${coreCount} CORES)`,
+        matrixRightTag: '1-CLICK UNDO',
         cells: [...coreCells, ...frameCells],
         footerLeft: `HOST: ${maskedHost}`,
-        footerRight: `${cpuPct}% CPU · ${ramPct}% RAM`,
+        footerRight: `${cpuPct}% CPU · VAULT READY`,
       };
     }
 

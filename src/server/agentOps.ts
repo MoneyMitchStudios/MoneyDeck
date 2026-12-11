@@ -485,6 +485,173 @@ export async function probeMcpServer(server: McpToolServer): Promise<{
   });
 }
 
+export async function invokeMcpTool(
+  server: McpToolServer,
+  toolName: string,
+  args: Record<string, unknown> = {}
+): Promise<{ ok: boolean; output: string; durationMs: number }> {
+  const startedAt = Date.now();
+  const cleanToolName = toolName.trim();
+  if (!cleanToolName || !/^[A-Za-z0-9_.:/-]{1,80}$/.test(cleanToolName)) {
+    return { ok: false, output: 'Invalid MCP tool name.', durationMs: 0 };
+  }
+
+  if (server.transport === 'http-sse') {
+    const urlErr = validateConnectionUrl(server.commandOrUrl, 'openai-compatible');
+    if (urlErr) return { ok: false, output: urlErr, durationMs: Date.now() - startedAt };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(server.commandOrUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: cleanToolName, arguments: args },
+        }),
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        return {
+          ok: false,
+          output: `MCP server returned HTTP ${res.status}: ${text.slice(0, 400)}`,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+      try {
+        const parsed = JSON.parse(text) as {
+          result?: { content?: Array<{ text?: string }>; isError?: boolean };
+          error?: { message?: string };
+        };
+        if (parsed.error) {
+          return {
+            ok: false,
+            output: parsed.error.message || 'MCP tool call failed.',
+            durationMs: Date.now() - startedAt,
+          };
+        }
+        const contentText = Array.isArray(parsed.result?.content)
+          ? parsed.result!.content
+              .map((c) => (typeof c?.text === 'string' ? c.text : JSON.stringify(c)))
+              .join('\n')
+          : JSON.stringify(parsed.result ?? parsed, null, 2);
+        return {
+          ok: !parsed.result?.isError,
+          output: contentText.slice(0, 8000),
+          durationMs: Date.now() - startedAt,
+        };
+      } catch {
+        return { ok: true, output: text.slice(0, 8000), durationMs: Date.now() - startedAt };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        output: err instanceof Error ? `MCP call failed: ${err.message}` : 'MCP tool call failed.',
+        durationMs: Date.now() - startedAt,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const bin = server.commandOrUrl.trim().toLowerCase().replace(/\.exe$/, '');
+  if (!ALLOWED_STDIO_MCP_BINS.has(bin)) {
+    return {
+      ok: false,
+      output: `Stdio MCP execution requires allowlisted runtimes (${Array.from(ALLOWED_STDIO_MCP_BINS).join(', ')}).`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const { spawn } = await import('node:child_process');
+  return new Promise((resolve) => {
+    let settled = false;
+    let outBuf = '';
+    let errBuf = '';
+    const finish = (ok: boolean, output: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      resolve({ ok, output: output.slice(0, 8000), durationMs: Date.now() - startedAt });
+    };
+
+    const child = spawn(server.commandOrUrl.trim(), server.args || [], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const timer = setTimeout(() => {
+      finish(
+        false,
+        errBuf.trim()
+          ? `MCP stdio timed out: ${errBuf.trim().slice(0, 240)}`
+          : `MCP tool "${cleanToolName}" did not respond within 8s.`
+      );
+    }, 8000);
+
+    child.on('error', (err) => finish(false, `Failed to spawn "${server.commandOrUrl}": ${err.message}`));
+    child.stderr?.on('data', (chunk: Buffer) => {
+      errBuf += chunk.toString('utf8');
+    });
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      outBuf += chunk.toString('utf8');
+      for (const line of outBuf.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) continue;
+        try {
+          const msg = JSON.parse(trimmed) as {
+            id?: number;
+            result?: { content?: Array<{ text?: string }>; isError?: boolean };
+            error?: { message?: string };
+          };
+          if (msg.id === 3) {
+            if (msg.error) {
+              finish(false, msg.error.message || 'MCP tool call returned an error.');
+              return;
+            }
+            const text = Array.isArray(msg.result?.content)
+              ? msg.result!.content
+                  .map((c) => (typeof c?.text === 'string' ? c.text : JSON.stringify(c)))
+                  .join('\n')
+              : JSON.stringify(msg.result ?? msg, null, 2);
+            finish(!msg.result?.isError, text || '(Empty MCP tool response)');
+            return;
+          }
+        } catch {
+          // Wait for complete line
+        }
+      }
+    });
+
+    try {
+      const initReq = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'MoneyDeck', version: '2.0' } },
+      });
+      const callReq = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: cleanToolName, arguments: args },
+      });
+      child.stdin?.write(`${initReq}\n${callReq}\n`);
+    } catch {
+      finish(false, 'Unable to write JSON-RPC tools/call to MCP stdin.');
+    }
+  });
+}
+
 export function cosineSimilarity(a: number[], b: number[]): number {
   if (a.length === 0 || a.length !== b.length) return 0;
   let dot = 0;

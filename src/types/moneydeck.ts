@@ -292,7 +292,7 @@ export interface AttachedFileContext {
   content: string;
 }
 
-export type ReasoningPreset = 'fast' | 'balanced' | 'deep';
+export type ReasoningPreset = 'fast' | 'balanced' | 'deep' | 'max';
 export type AutoLockMinutes = 0 | 5 | 15 | 60;
 
 export interface ResourceAlertThresholds {
@@ -437,6 +437,8 @@ export interface AiUsageTelemetry {
   totalRequests: number;
   totalLatencyMs: number;
   totalEstTokens: number;
+  estimatedCostUsd?: number;
+  localOnlyRequests?: number;
   lastProviderName?: string;
   lastModelUsed?: string;
 }
@@ -1104,6 +1106,7 @@ export interface AutonomousAgentRunResult {
   agentName: string;
   modelUsed: string;
   connectionName: string;
+  planningEngine?: 'gemini-function-calling' | 'deterministic-fallback';
   steps: AutonomousAgentStep[];
   finalReport: string;
   proposedMutatingCommand: string | null;
@@ -1144,6 +1147,14 @@ export interface TransferTaskItem {
   canCancel?: boolean;
 }
 
+export interface HostGpuAdapter {
+  name: string;
+  vendor: 'nvidia' | 'amd' | 'intel' | 'unknown';
+  driverVersion: string;
+  vramMb?: number;
+  isDiscrete: boolean;
+}
+
 export interface WinSuiteEnvProbe {
   platform: NodeJS.Platform;
   osVersion: string;
@@ -1153,22 +1164,51 @@ export interface WinSuiteEnvProbe {
   powershellAvailable: boolean;
   wingetInstalled: boolean;
   wingetVersion: string | null;
+  chocoInstalled?: boolean;
+  chocoVersion?: string | null;
+  scoopInstalled?: boolean;
+  scoopVersion?: string | null;
   gpuVendor: 'nvidia' | 'amd' | 'intel' | 'unknown';
   gpuName: string;
   gpuDriverVersion: string;
+  gpus?: HostGpuAdapter[];
   checkedAt: string;
 }
+
+export type SoftwareUpdateSource = 'winget' | 'winget.run' | 'choco' | 'scoop' | 'registry';
+export type DriverUpdateSource =
+  | 'wua-com'
+  | 'ms-catalog'
+  | 'nvidia-api'
+  | 'intel-dsa'
+  | 'amd-api'
+  | 'intel-portal'
+  | 'pnp-wmi';
 
 export interface SoftwarePackageUpdate {
   id: string;
   name: string;
   installedVersion: string;
   availableVersion: string | null;
-  source: 'winget' | 'winget.run' | 'registry';
+  source: SoftwareUpdateSource;
   publisher: string;
   hasUpdate: boolean;
+  installCommand?: string;
+  description?: string;
   releaseNotesUrl?: string;
   homepageUrl?: string;
+}
+
+export interface HostHardwareDevice {
+  pnpDeviceId: string;
+  hardwareId: string;
+  hardwareIds: string[];
+  deviceName: string;
+  deviceClass: string;
+  manufacturer: string;
+  driverVersion: string;
+  resolvedVendor?: string;
+  resolvedDevice?: string;
 }
 
 export interface HardwareDriverItem {
@@ -1182,15 +1222,42 @@ export interface HardwareDriverItem {
   status: 'up-to-date' | 'update-available' | 'unknown';
   latestVersion?: string | null;
   updateTitle?: string;
-  source: 'wua-com' | 'nvidia-api' | 'amd-api' | 'pnp-wmi';
+  source: DriverUpdateSource;
+  hardwareId?: string;
+  matchedHardwareId?: string;
+  matchedDeviceName?: string;
   downloadUrl?: string;
+  releaseNotesUrl?: string;
+  fileSize?: string;
+  sha1Hash?: string;
+  targetOs?: string;
+}
+
+export interface UpdateSourceStatus {
+  id: string;
+  label: string;
+  kind: 'software' | 'driver' | 'hwid';
+  ok: boolean;
+  count: number;
+  detail: string;
 }
 
 export interface DriversUpdatesScanResult {
   env: WinSuiteEnvProbe;
   software: SoftwarePackageUpdate[];
   drivers: HardwareDriverItem[];
+  detectedHardwareDevices?: HostHardwareDevice[];
+  queriedHardwareMatch?: {
+    rawInput: string;
+    bus: 'PCI' | 'USB' | 'HDAUDIO' | 'OTHER';
+    vendorId: string;
+    deviceId: string;
+    vendorName?: string;
+    deviceName?: string;
+  } | null;
   wingetRunCatalogMatches: SoftwarePackageUpdate[];
+  softwareCatalogMatches?: SoftwarePackageUpdate[];
+  sourceStatuses?: UpdateSourceStatus[];
   scannedAt: string;
   sourcesUsed: string[];
   note?: string;
@@ -1208,7 +1275,7 @@ export interface WinTweakItem {
   category: WinTweakCategory;
   title: string;
   description: string;
-  sourceInspiration: 'ChrisTitusTech/winutil' | 'Raphire/Win11Debloat' | 'hellzerg/optimizer' | 'Builtbybel/Bloatynosy';
+  sourceInspiration: string;
   safetyTier: 'safe' | 'moderate' | 'advanced';
   requiresRestart: boolean;
   registryTarget: string;
@@ -1336,3 +1403,117 @@ export interface PcHardeningPosture {
   hardeningScore: number;
   checkedAt: string;
 }
+
+export type ManagedServerOs = 'windows' | 'linux' | 'macos' | 'unknown';
+
+export interface ManagedServerTelemetry {
+  hostname: string;
+  platform: string;
+  arch: string;
+  osVersion: string;
+  cpuModel: string;
+  cpuPct: number;
+  ramPct: number;
+  totalMemGb: number;
+  freeMemGb: number;
+  uptimeSeconds: number;
+  gpuName?: string;
+  disks?: Array<{ mount: string; freeGb: number; totalGb: number; usedPct: number }>;
+  ipAddresses?: string[];
+  agentVersion: string;
+  reportedAt: string;
+}
+
+export interface ServerAgentTask {
+  id: string;
+  command: string;
+  label: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  createdAt: string;
+  completedAt?: string | null;
+  exitCode?: number | null;
+  stdout?: string;
+  stderr?: string;
+}
+
+export interface ManagedServerRecord {
+  id: string;
+  name: string;
+  host: string;
+  os: ManagedServerOs;
+  role: string;
+  tags: string[];
+  agentToken: string;
+  enrolled: boolean;
+  lastSeenAt: string | null;
+  telemetry: ManagedServerTelemetry | null;
+  tasks: ServerAgentTask[];
+  createdAt: string;
+}
+
+export interface ManagedServerSummary {
+  id: string;
+  name: string;
+  host: string;
+  os: ManagedServerOs;
+  role: string;
+  tags: string[];
+  tokenPreview: string;
+  enrolled: boolean;
+  online: boolean;
+  lastSeenAt: string | null;
+  telemetry: ManagedServerTelemetry | null;
+  tasks: ServerAgentTask[];
+  createdAt: string;
+}
+
+export interface ServerInstallerBundleInfo {
+  serverId: string;
+  serverName: string;
+  controllerUrl: string;
+  agentToken: string;
+  windowsOneLiner: string;
+  linuxOneLiner: string;
+  windowsScript: string;
+  linuxScript: string;
+  agentSource: string;
+  configJson: string;
+}
+
+export type PanelAiAuditLens = 'security' | 'performance' | 'remediation' | 'compliance';
+
+export interface PanelAiAuditFinding {
+  severity: 'info' | 'low' | 'medium' | 'high' | 'critical';
+  title: string;
+  detail: string;
+  recommendation: string;
+  command?: string;
+}
+
+export interface PanelAiAuditCommand {
+  label: string;
+  command: string;
+  riskHint: RiskTier;
+}
+
+export interface PanelAiAuditResult {
+  sectionId: string;
+  sectionLabel: string;
+  lens: PanelAiAuditLens;
+  reasoningPreset: ReasoningPreset;
+  score: number;
+  riskLevel: 'low' | 'medium' | 'high' | 'critical';
+  executiveSummary: string;
+  findings: PanelAiAuditFinding[];
+  recommendedCommands: PanelAiAuditCommand[];
+  contextSources: string[];
+  connectionName: string;
+  modelUsed: string;
+  failoverTriggered: boolean;
+  dlpRedactionCount?: number;
+  latencyMs: number;
+  estTokens: number;
+  generatedAt: string;
+}
+
+

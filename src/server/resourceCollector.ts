@@ -225,6 +225,34 @@ async function safeExec(file: string, args: string[], timeoutMs = 2500): Promise
   }
 }
 
+export interface Win32VideoControllerEntry {
+  Name?: string;
+  DriverVersion?: string;
+  AdapterRAM?: number;
+  PNPDeviceID?: string;
+}
+
+export function selectPreferredWin32VideoController(
+  adapters: Win32VideoControllerEntry[]
+): Win32VideoControllerEntry | null {
+  if (!Array.isArray(adapters) || adapters.length === 0) return null;
+  const scoreAdapter = (a: Win32VideoControllerEntry): number => {
+    const name = String(a?.Name || '').toLowerCase();
+    const pnp = String(a?.PNPDeviceID || '').toUpperCase();
+    if (!name) return -100;
+    if (/microsoft basic|remote display|parsec|virtual|meta|iddcx/i.test(name)) return -50;
+    if (name.includes('nvidia') || pnp.includes('VEN_10DE')) return 400;
+    if (name.includes('amd') || name.includes('radeon') || pnp.includes('VEN_1002')) return 300;
+    if (name.includes('intel') || pnp.includes('VEN_8086')) return 150;
+    return 50;
+  };
+  const ranked = [...adapters]
+    .map((adapter) => ({ adapter, score: scoreAdapter(adapter) }))
+    .filter((entry) => entry.score >= 0)
+    .sort((a, b) => b.score - a.score);
+  return ranked[0]?.adapter ?? null;
+}
+
 async function collectGpuTelemetry(): Promise<GpuTelemetry> {
   const nvidiaBin = resolveWindowsBinary('nvidia-smi');
   const nvidiaOut = await safeExec(nvidiaBin, [
@@ -238,25 +266,42 @@ async function collectGpuTelemetry(): Promise<GpuTelemetry> {
 
   if (process.platform === 'win32') {
     const psBin = resolveWindowsBinary('powershell');
-    // Uses language-independent CIM GPU performance class (works on Polish, English, German, etc. Windows)
+    // Query ALL Win32_VideoController instances and prioritize discrete GPU (NVIDIA/AMD) over integrated Intel
     const psScript = [
       '$ErrorActionPreference = "SilentlyContinue";',
-      '$gpu = Get-CimInstance Win32_VideoController | Select-Object -First 1 Name, AdapterRAM;',
+      '$gpus = @(Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM, PNPDeviceID);',
       '$util = 0;',
       'try { $s = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | Where-Object { $_.Name -like "*engtype_3D*" }; if ($s) { $util = [math]::Round(($s | Measure-Object UtilizationPercentage -Sum).Sum) } } catch {}',
-      '$ramBytes = if ($gpu.AdapterRAM -and $gpu.AdapterRAM -gt 0) { [uint64]$gpu.AdapterRAM } else { 0 };',
-      '[PSCustomObject]@{ name = $gpu.Name; memMb = [math]::Round(($ramBytes / 1MB)); util = [math]::Min(100, [math]::Max(0, $util)) } | ConvertTo-Json -Compress',
+      '[PSCustomObject]@{ gpus = $gpus; util = [math]::Min(100, [math]::Max(0, $util)) } | ConvertTo-Json -Compress -Depth 3',
     ].join(' ');
     const winOut = await safeExec(psBin, ['-NoProfile', '-NonInteractive', '-Command', psScript], 3500);
     if (winOut) {
       try {
-        const parsed = JSON.parse(winOut.trim()) as { name?: string; memMb?: number; util?: number };
-        if (parsed.name) {
-          const totalMb = typeof parsed.memMb === 'number' && parsed.memMb > 0 ? parsed.memMb : 0;
+        const parsed = JSON.parse(winOut.trim()) as {
+          gpus?: Win32VideoControllerEntry[] | Win32VideoControllerEntry;
+          util?: number;
+        };
+        const rawList = Array.isArray(parsed.gpus)
+          ? parsed.gpus
+          : parsed.gpus
+            ? [parsed.gpus]
+            : [];
+        const chosen = selectPreferredWin32VideoController(rawList);
+        if (chosen?.Name) {
+          const ramBytes =
+            typeof chosen.AdapterRAM === 'number' && chosen.AdapterRAM > 0 ? chosen.AdapterRAM : 0;
+          const totalMb = ramBytes > 0 ? Math.round(ramBytes / (1024 * 1024)) : 0;
+          const allNames = rawList
+            .map((g) => String(g.Name || '').trim())
+            .filter((n) => n && !/microsoft basic/i.test(n));
+          const displayName =
+            allNames.length > 1
+              ? `${chosen.Name} (+${allNames.length - 1} iGPU/Adapter)`
+              : String(chosen.Name);
           return {
             available: true,
             source: 'windows-counter',
-            name: parsed.name,
+            name: displayName,
             utilizationPct: typeof parsed.util === 'number' ? Math.min(100, Math.max(0, parsed.util)) : 0,
             memoryUsedMb: 0,
             memoryTotalMb: totalMb,

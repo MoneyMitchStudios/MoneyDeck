@@ -90,10 +90,15 @@ export function AndroidAdbView({
     null
   );
 
-  // Wireless ADB Pair & Connect
+  // Wireless ADB Pair & Connect (Android 11-15 two-port + mDNS discovery)
   const [wifiHostPort, setWifiHostPort] = useState('');
+  const [wifiPairHostPort, setWifiPairHostPort] = useState('');
   const [pairingCode, setPairingCode] = useState('');
   const [connectingWifi, setConnectingWifi] = useState(false);
+  const [scanningMdns, setScanningMdns] = useState(false);
+  const [mdnsEndpoints, setMdnsEndpoints] = useState<
+    Array<{ name: string; serviceType: string; hostPort: string }>
+  >([]);
 
   // Platform-Tools WinGet Installer
   const [installingTools, setInstallingTools] = useState(false);
@@ -110,7 +115,7 @@ export function AndroidAdbView({
 
   // AI-to-ADB Copilot state
   const [aiPrompt, setAiPrompt] = useState(
-    'Sprawdź temperaturę baterii, napięcie ładowania oraz listę procesów obciążających CPU'
+    'Check battery temperature, charging voltage, and top CPU-consuming processes on this device'
   );
   const [aiLoading, setAiLoading] = useState(false);
   const [aiResponse, setAiResponse] = useState<{
@@ -318,12 +323,14 @@ export function AndroidAdbView({
       const res = await api.connectWirelessAdb(
         token,
         wifiHostPort.trim(),
-        pairingCode.trim() || undefined
+        pairingCode.trim() || undefined,
+        wifiPairHostPort.trim() || undefined
       );
       setOverview(res.overview);
       setSelectedSerial(res.result.serial);
       setPairingCode('');
-      setStatusBanner({ tone: 'ok', text: res.result.message });
+      setWifiPairHostPort('');
+      setStatusBanner({ tone: res.result.ok ? 'ok' : 'err', text: res.result.message });
       onRefreshAudit();
     } catch (err) {
       setStatusBanner({
@@ -332,6 +339,32 @@ export function AndroidAdbView({
       });
     } finally {
       setConnectingWifi(false);
+    }
+  }
+
+  async function handleScanMdns() {
+    if (scanningMdns) return;
+    setScanningMdns(true);
+    setStatusBanner(null);
+    try {
+      const res = await api.discoverAdbMdns(token);
+      setMdnsEndpoints(res.endpoints);
+      setStatusBanner({
+        tone: res.ok ? 'ok' : 'err',
+        text: res.message,
+      });
+      if (res.endpoints.length > 0 && !wifiHostPort) {
+        const connectMatch =
+          res.endpoints.find((ep) => ep.serviceType.includes('connect')) ?? res.endpoints[0];
+        setWifiHostPort(connectMatch.hostPort);
+      }
+    } catch (err) {
+      setStatusBanner({
+        tone: 'err',
+        text: err instanceof ApiError ? err.message : 'mDNS discovery failed.',
+      });
+    } finally {
+      setScanningMdns(false);
     }
   }
 
@@ -570,7 +603,7 @@ export function AndroidAdbView({
         serial: selectedSerial,
         mode: 'diagnose-logcat',
         prompt:
-          'Przeanalizuj błędy Logcat / ANR, wskaż dokładną przyczynę w kodzie lub konfiguracji Androida i podaj komendę naprawczą ADB.',
+          'Analyze these Logcat / ANR errors, identify the root cause in Android code or device config, and provide a safe ADB remediation command.',
         logcatText: logcatRaw,
       });
       setLogcatDiagnosis({
@@ -781,45 +814,103 @@ export function AndroidAdbView({
           </div>
         )}
 
-        {/* Wireless ADB over Wi-Fi Pairing & TCP/IP Connect Form */}
+        {/* Wireless ADB over Wi-Fi Pairing (Android 11-15 Two-Port) & mDNS Discovery */}
         <form
           onSubmit={handleConnectWifi}
-          className="pt-2 border-t border-[#CBD2D9] dark:border-[#263038] flex flex-wrap items-end gap-2.5"
+          className="pt-2 border-t border-[#CBD2D9] dark:border-[#263038] space-y-2"
         >
-          <div className="flex-1 min-w-[200px]">
-            <label className="block text-[11px] text-[#475569] dark:text-[#8B98A5] mb-1">
-              Wireless ADB IP:Port (TCP/IP 5555 or Wireless Debugging Port)
-            </label>
-            <input
-              type="text"
-              value={wifiHostPort}
-              onChange={(e) => setWifiHostPort(e.target.value)}
-              placeholder="192.168.x.x:5555"
-              className="w-full px-2.5 py-1.5 text-xs tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F]"
-            />
+          <div className="flex flex-wrap items-end gap-2.5">
+            <div className="flex-1 min-w-[180px]">
+              <label
+                htmlFor="adb-connect-hostport"
+                className="block text-[11px] text-[#475569] dark:text-[#8B98A5] mb-1"
+              >
+                Connect IP:Port (Wireless Debugging / TCP 5555)
+              </label>
+              <input
+                id="adb-connect-hostport"
+                type="text"
+                value={wifiHostPort}
+                onChange={(e) => setWifiHostPort(e.target.value)}
+                placeholder="192.168.1.42:37891"
+                className="w-full px-2.5 py-1.5 text-xs tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F]"
+              />
+            </div>
+            <div className="flex-1 min-w-[180px]">
+              <label
+                htmlFor="adb-pair-hostport"
+                className="block text-[11px] text-[#475569] dark:text-[#8B98A5] mb-1"
+              >
+                Pairing IP:Port (Android 11–15 Pair Dialog, Optional)
+              </label>
+              <input
+                id="adb-pair-hostport"
+                type="text"
+                value={wifiPairHostPort}
+                onChange={(e) => setWifiPairHostPort(e.target.value)}
+                placeholder="192.168.1.42:41234"
+                className="w-full px-2.5 py-1.5 text-xs tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F]"
+              />
+            </div>
+            <div className="w-36">
+              <label
+                htmlFor="adb-pair-code"
+                className="block text-[11px] text-[#475569] dark:text-[#8B98A5] mb-1"
+              >
+                6-Digit Pair Code
+              </label>
+              <input
+                id="adb-pair-code"
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={pairingCode}
+                onChange={(e) => setPairingCode(e.target.value.replace(/\D/g, ''))}
+                placeholder="123456"
+                className="w-full px-2.5 py-1.5 text-xs tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F] tabular-nums"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleScanMdns}
+              disabled={scanningMdns}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] text-[#111820] dark:text-[#E6EDF3] hover:border-[#0284C7] dark:hover:border-[#FF8A00] disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${scanningMdns ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>{scanningMdns ? 'Scanning...' : 'Scan mDNS'}</span>
+            </button>
+            <button
+              type="submit"
+              disabled={connectingWifi}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white hover:opacity-90 disabled:opacity-50"
+            >
+              <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{connectingWifi ? 'Connecting...' : 'Pair & Connect Wi-Fi'}</span>
+            </button>
           </div>
-          <div className="w-48">
-            <label className="block text-[11px] text-[#475569] dark:text-[#8B98A5] mb-1">
-              6-Digit Pair Code (Optional)
-            </label>
-            <input
-              type="text"
-              inputMode="numeric"
-              maxLength={6}
-              value={pairingCode}
-              onChange={(e) => setPairingCode(e.target.value.replace(/\D/g, ''))}
-              placeholder="123456"
-              className="w-full px-2.5 py-1.5 text-xs tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F] tabular-nums"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={connectingWifi}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white hover:opacity-90 disabled:opacity-50"
-          >
-            <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{connectingWifi ? 'Connecting...' : 'Pair / Connect Wi-Fi ADB'}</span>
-          </button>
+          {mdnsEndpoints.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              <span className="uppercase tracking-wider font-semibold text-[#64748B] dark:text-[#8B98A5]">
+                mDNS Services:
+              </span>
+              {mdnsEndpoints.map((ep) => (
+                <button
+                  key={`${ep.serviceType}-${ep.hostPort}`}
+                  type="button"
+                  onClick={() => {
+                    if (ep.serviceType.includes('pairing')) {
+                      setWifiPairHostPort(ep.hostPort);
+                    } else {
+                      setWifiHostPort(ep.hostPort);
+                    }
+                  }}
+                  className="px-2 py-0.5 border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0B0F13] text-[#111820] dark:text-[#E6EDF3] hover:border-[#3FB950]"
+                >
+                  {ep.serviceType.includes('pairing') ? 'PAIR' : 'CONNECT'} · {ep.hostPort}
+                </button>
+              ))}
+            </div>
+          )}
         </form>
       </section>
 
@@ -1053,7 +1144,7 @@ export function AndroidAdbView({
 
             <div className="p-4 space-y-3 flex-1 flex flex-col">
               <p className="text-[11px] text-[#475569] dark:text-[#8B98A5]">
-                Opisz po polsku lub angielsku, co chcesz zrobić na urządzeniu Android — AI wygeneruje gotową komendę <code>adb{selectedSerial ? ` -s ${selectedSerial}` : ''}</code> do uruchomienia jednym kliknięciem.
+                Describe in plain language what you want to inspect or run on Android — AI will generate a ready-to-run <code>adb{selectedSerial ? ` -s ${selectedSerial}` : ''}</code> command.
               </p>
 
               <div className="flex flex-wrap gap-1.5">
@@ -1074,7 +1165,7 @@ export function AndroidAdbView({
                   rows={3}
                   value={aiPrompt}
                   onChange={(e) => setAiPrompt(e.target.value)}
-                  placeholder="Np. Sprawdź które aplikacje zużywają najwięcej RAMu i wyczyść cache..."
+                  placeholder="e.g. Check which apps use the most RAM and clear their cache..."
                   className="w-full px-3 py-2 text-xs tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F]"
                 />
                 <button

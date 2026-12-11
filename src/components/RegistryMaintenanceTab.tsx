@@ -3,6 +3,7 @@ import {
   Archive,
   CheckCircle2,
   DatabaseBackup,
+  Download,
   Eraser,
   RefreshCw,
   RotateCcw,
@@ -39,6 +40,7 @@ export function RegistryMaintenanceTab({ token, onRefreshAudit }: RegistryMainte
   const [scanningAudit, setScanningAudit] = useState(false);
   const [cleaningId, setCleaningId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
   const [progressBanner, setProgressBanner] = useState<{
     title: string;
@@ -177,6 +179,30 @@ export function RegistryMaintenanceTab({ token, onRefreshAudit }: RegistryMainte
       toast.error(err instanceof ApiError ? err.message : 'Failed to restore snapshot.');
     } finally {
       setRestoringId(null);
+    }
+  }
+
+  async function handleDownloadSnapshot(snap: RegistryBackupSnapshot) {
+    if (downloadingId) return;
+    setDownloadingId(snap.id);
+    try {
+      const blob = await api.downloadRegistryBackupScript(token, snap.id);
+      const fileName = `moneydeck-rollback-${snap.id}.ps1`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success(`Downloaded ${fileName}`);
+    } catch (err) {
+      toast.error(
+        err instanceof ApiError ? err.message : 'Failed to download rollback script (.ps1).'
+      );
+    } finally {
+      setDownloadingId(null);
     }
   }
 
@@ -336,15 +362,26 @@ export function RegistryMaintenanceTab({ token, onRefreshAudit }: RegistryMainte
                       {snap.restorePointCreated ? ' · System Restore Point Linked' : ''}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={restoringId === snap.id}
-                    onClick={() => handleRestoreSnapshot(snap)}
-                    className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-[#CBD5E1] dark:border-[#263038] hover:border-[#0284C7] dark:hover:border-[#FF8A00]"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>{restoringId === snap.id ? 'Restoring...' : '1-Click Restore'}</span>
-                  </button>
+                  <div className="shrink-0 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={restoringId === snap.id}
+                      onClick={() => handleRestoreSnapshot(snap)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-[#CBD5E1] dark:border-[#263038] hover:border-[#0284C7] dark:hover:border-[#FF8A00]"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>{restoringId === snap.id ? 'Restoring...' : '1-Click Restore'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={downloadingId === snap.id}
+                      onClick={() => handleDownloadSnapshot(snap)}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold border border-[#CBD5E1] dark:border-[#263038] hover:border-[#0284C7] dark:hover:border-[#3FB950]"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>{downloadingId === snap.id ? '...' : 'Download .ps1'}</span>
+                    </button>
+                  </div>
                 </div>
               ))
             )}

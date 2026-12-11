@@ -2,20 +2,25 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  Bot,
   Check,
+  Copy,
   Download,
   Edit3,
+  HardDrive,
+  KeyRound,
   Network,
+  Plus,
   Power,
   Radio,
   RefreshCw,
   Router,
+  Send,
   Server,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   Terminal,
+  Trash2,
   Wifi,
   Zap,
 } from 'lucide-react';
@@ -24,7 +29,14 @@ import { usePrivacy } from '../lib/PrivacyContext';
 import { useTelemetryStore } from '../lib/TelemetryContext';
 import { useToast } from '../lib/ToastContext';
 import { AviationWifiRadar } from './AviationWifiRadar';
-import type { KnownLanDevice, LanDeviceInfo, NetworkRadarOverview } from '../types/moneydeck';
+import type {
+  KnownLanDevice,
+  LanDeviceInfo,
+  ManagedServerOs,
+  ManagedServerSummary,
+  NetworkRadarOverview,
+  ServerInstallerBundleInfo,
+} from '../types/moneydeck';
 
 interface NetworkRadarViewProps {
   token: string;
@@ -33,7 +45,7 @@ interface NetworkRadarViewProps {
   onRefreshAudit: () => void;
 }
 
-type RadarTab = 'wifi' | 'lan' | 'sockets';
+type RadarTab = 'wifi' | 'lan' | 'sockets' | 'servers';
 
 export function NetworkRadarView({
   token,
@@ -74,15 +86,24 @@ export function NetworkRadarView({
     null
   );
 
-  // AI Network Security Audit state
-  const [auditingAi, setAuditingAi] = useState(false);
-  const [aiAuditResult, setAiAuditResult] = useState<{
-    report: string;
-    suggestedCommand: string | null;
-    modelUsed: string;
-    connectionName: string;
-    latencyMs: number;
-  } | null>(null);
+  // Network Server Fleet & Client Agent state
+  const [fleetServers, setFleetServers] = useState<ManagedServerSummary[]>([]);
+  const [fleetLoading, setFleetLoading] = useState(false);
+  const [suggestedControllerUrl, setSuggestedControllerUrl] = useState('');
+  const [controllerUrlInput, setControllerUrlInput] = useState('');
+  const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
+  const [installerInfo, setInstallerInfo] = useState<ServerInstallerBundleInfo | null>(null);
+  const [installerLoading, setInstallerLoading] = useState(false);
+  const [showInstallerPanel, setShowInstallerPanel] = useState(false);
+  const [installerScriptTab, setInstallerScriptTab] = useState<'windows' | 'linux' | 'agent'>('windows');
+  const [addingServer, setAddingServer] = useState(false);
+  const [newServerName, setNewServerName] = useState('');
+  const [newServerHost, setNewServerHost] = useState('');
+  const [newServerOs, setNewServerOs] = useState<ManagedServerOs>('linux');
+  const [newServerRole, setNewServerRole] = useState('LAN Server');
+  const [remoteCmdInput, setRemoteCmdInput] = useState('');
+  const [remoteCmdLabel, setRemoteCmdLabel] = useState('');
+  const [queueingTask, setQueueingTask] = useState(false);
 
   // Sync live SSE updates from global TelemetryStore
   useEffect(() => {
@@ -104,6 +125,27 @@ export function NetworkRadarView({
       setApSignalHistory(storeApHistory);
     }
   }, [storeApHistory]);
+
+  const loadFleetServers = useCallback(async () => {
+    setFleetLoading(true);
+    try {
+      const res = await api.getFleetServers(token);
+      setFleetServers(res.servers);
+      setSuggestedControllerUrl(res.suggestedControllerUrl);
+      setControllerUrlInput((curr) => curr || res.suggestedControllerUrl);
+      setSelectedServerId((curr) => {
+        if (curr && res.servers.some((s) => s.id === curr)) return curr;
+        return res.servers[0]?.id ?? null;
+      });
+    } catch (err) {
+      pushToast(
+        err instanceof ApiError ? err.message : 'Unable to load managed network servers.',
+        'error'
+      );
+    } finally {
+      setFleetLoading(false);
+    }
+  }, [token, pushToast]);
 
   const loadRadar = useCallback(async () => {
     setLoading(true);
@@ -129,12 +171,20 @@ export function NetworkRadarView({
   }, [storeRadar, loadRadar]);
 
   useEffect(() => {
+    void loadFleetServers();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  useEffect(() => {
     if (autoScanSec === 0) return;
     const timer = window.setInterval(() => {
-      if (!document.hidden) void loadRadar();
+      if (!document.hidden) {
+        void loadRadar();
+        if (activeTab === 'servers') void loadFleetServers();
+      }
     }, autoScanSec * 1000);
     return () => window.clearInterval(timer);
-  }, [autoScanSec, loadRadar]);
+  }, [autoScanSec, activeTab, loadRadar, loadFleetServers]);
 
   async function handleProbeDevice(ipAddress: string) {
     setProbingIp(ipAddress);
@@ -238,20 +288,179 @@ export function NetworkRadarView({
     pushToast(`Exported Wi-Fi & LAN snapshot (${format.toUpperCase()}).`, 'success');
   }
 
-  async function handleRunAiNetworkAudit() {
-    setAuditingAi(true);
-    setStatusNotice(null);
+  async function handleOpenInstallerForServer(serverId: string, overrideControllerUrl?: string) {
+    setSelectedServerId(serverId);
+    setShowInstallerPanel(true);
+    setInstallerLoading(true);
     try {
-      const res = await api.runNetworkAiAudit(token);
-      setAiAuditResult(res);
+      const targetUrl = (overrideControllerUrl ?? controllerUrlInput) || suggestedControllerUrl || undefined;
+      const bundle = await api.getFleetServerInstaller(token, serverId, targetUrl);
+      setInstallerInfo(bundle);
+      if (!controllerUrlInput && bundle.controllerUrl) {
+        setControllerUrlInput(bundle.controllerUrl);
+      }
+    } catch (err) {
+      pushToast(
+        err instanceof ApiError ? err.message : 'Failed to load client agent installer bundle.',
+        'error'
+      );
+    } finally {
+      setInstallerLoading(false);
+    }
+  }
+
+  async function handleAddServerSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newServerName.trim() || !newServerHost.trim() || addingServer) return;
+    setAddingServer(true);
+    try {
+      const { summary } = await api.createFleetServer(token, {
+        name: newServerName.trim(),
+        host: newServerHost.trim(),
+        os: newServerOs,
+        role: newServerRole.trim() || 'LAN Server',
+      });
+      setFleetServers((prev) => [summary, ...prev]);
+      setNewServerName('');
+      setNewServerHost('');
+      setSelectedServerId(summary.id);
+      setInstallerScriptTab(summary.os === 'windows' ? 'windows' : 'linux');
+      pushToast(`Registered ${summary.name} (${summary.host}).`, 'success');
+      onRefreshAudit();
+      await handleOpenInstallerForServer(summary.id);
+    } catch (err) {
+      pushToast(
+        err instanceof ApiError ? err.message : 'Failed to add managed server.',
+        'error'
+      );
+    } finally {
+      setAddingServer(false);
+    }
+  }
+
+  async function handleEnrollLanDevice(dev: LanDeviceInfo, known?: KnownLanDevice) {
+    const inferredOs: ManagedServerOs =
+      dev.openPorts.includes(3389) || dev.openPorts.includes(445)
+        ? 'windows'
+        : dev.openPorts.includes(22)
+          ? 'linux'
+          : 'unknown';
+    const label =
+      known?.nickname ||
+      (dev.hostname && dev.hostname !== 'unknown' ? dev.hostname : dev.ipAddress);
+    setAddingServer(true);
+    try {
+      const { summary } = await api.createFleetServer(token, {
+        name: label,
+        host: dev.ipAddress,
+        os: inferredOs,
+        role: 'LAN Node',
+      });
+      setFleetServers((prev) => [summary, ...prev]);
+      setActiveTab('servers');
+      setSelectedServerId(summary.id);
+      setInstallerScriptTab(summary.os === 'windows' ? 'windows' : 'linux');
+      pushToast(`Enrolled ${summary.name} into Network Servers.`, 'success');
+      onRefreshAudit();
+      await handleOpenInstallerForServer(summary.id);
+    } catch (err) {
+      pushToast(
+        err instanceof ApiError ? err.message : 'Failed to enroll LAN device.',
+        'error'
+      );
+    } finally {
+      setAddingServer(false);
+    }
+  }
+
+  async function handleRotateToken(serverId: string) {
+    try {
+      const { summary } = await api.rotateFleetServerToken(token, serverId);
+      setFleetServers((prev) => prev.map((s) => (s.id === summary.id ? summary : s)));
+      pushToast(`Rotated agent token for ${summary.name}.`, 'success');
+      if (showInstallerPanel && selectedServerId === serverId) {
+        await handleOpenInstallerForServer(serverId);
+      }
+    } catch (err) {
+      pushToast(err instanceof ApiError ? err.message : 'Failed to rotate agent token.', 'error');
+    }
+  }
+
+  async function handleDeleteServer(srv: ManagedServerSummary) {
+    try {
+      await api.deleteFleetServer(token, srv.id);
+      setFleetServers((prev) => {
+        const next = prev.filter((s) => s.id !== srv.id);
+        if (selectedServerId === srv.id) {
+          setSelectedServerId(next[0]?.id ?? null);
+          setShowInstallerPanel(false);
+          setInstallerInfo(null);
+        }
+        return next;
+      });
+      pushToast(`Removed server ${srv.name}.`, 'info');
       onRefreshAudit();
     } catch (err) {
-      setStatusNotice({
-        tone: 'err',
-        text: err instanceof ApiError ? err.message : 'AI Network Audit failed.',
+      pushToast(err instanceof ApiError ? err.message : 'Failed to remove server.', 'error');
+    }
+  }
+
+  async function handleDownloadServerZip(srv: ManagedServerSummary) {
+    try {
+      const blob = await api.downloadFleetServerZip(
+        token,
+        srv.id,
+        controllerUrlInput || suggestedControllerUrl || undefined
+      );
+      const slug = srv.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || srv.id;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `moneydeck-agent-${slug}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      pushToast(`Downloaded moneydeck-agent-${slug}.zip`, 'success');
+    } catch (err) {
+      pushToast(
+        err instanceof ApiError ? err.message : 'Failed to download client agent ZIP.',
+        'error'
+      );
+    }
+  }
+
+  async function handleQueueTask(serverId: string, command: string, label?: string) {
+    if (!command.trim() || queueingTask) return;
+    setQueueingTask(true);
+    try {
+      const res = await api.queueFleetServerTask(token, serverId, {
+        command: command.trim(),
+        label: label?.trim() || undefined,
       });
+      setFleetServers((prev) => prev.map((s) => (s.id === res.summary.id ? res.summary : s)));
+      if (!label) {
+        setRemoteCmdInput('');
+        setRemoteCmdLabel('');
+      }
+      pushToast(`Queued task "${res.task.label}" for agent check-in.`, 'success');
+      onRefreshAudit();
+    } catch (err) {
+      pushToast(
+        err instanceof ApiError ? err.message : 'Failed to queue remote server command.',
+        'error'
+      );
     } finally {
-      setAuditingAi(false);
+      setQueueingTask(false);
+    }
+  }
+
+  async function handleCopyText(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      pushToast(`Copied ${label} to clipboard.`, 'success');
+    } catch {
+      pushToast('Clipboard unavailable in this browser context.', 'warning');
     }
   }
 
@@ -343,25 +552,27 @@ export function NetworkRadarView({
 
         <div className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane p-3.5 flex flex-col justify-between">
           <div className="flex items-center justify-between text-xs text-[#475569] dark:text-[#8B98A5]">
-            <span>AI Network Auditor</span>
-            <Bot className="w-4 h-4 text-[#58A6FF]" aria-hidden="true" />
+            <span>Managed Server Fleet</span>
+            <Server className="w-4 h-4 text-[#0284C7] dark:text-[#FF8A00]" aria-hidden="true" />
           </div>
-          <div className="flex items-center gap-2 mt-2">
+          <p className="mt-1 text-base font-bold text-[#111820] dark:text-[#E6EDF3] tabular-nums">
+            {fleetServers.filter((s) => s.online).length}/{fleetServers.length} Online
+          </p>
+          <div className="flex items-center gap-2 mt-1.5">
             <button
               type="button"
-              onClick={handleRunAiNetworkAudit}
-              disabled={auditingAi}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold tui-pane border border-[#FF8A00] bg-[#C85A00] hover:bg-[#E06600] text-[#FFF7ED] disabled:opacity-50"
+              onClick={() => setActiveTab('servers')}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] text-[#0284C7] dark:text-[#FF8A00] hover:bg-[#E0F2FE] dark:hover:bg-[#FF8A00]/15"
             >
-              <Bot className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{auditingAi ? 'Auditing...' : 'AI Audit Wi-Fi & LAN'}</span>
+              <Server className="w-3 h-3" aria-hidden="true" />
+              <span>Manage Fleet</span>
             </button>
             <button
               type="button"
               onClick={loadRadar}
               disabled={loading}
               aria-label="Rescan Wi-Fi and LAN"
-              className="p-1.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5] hover:text-[#111820] dark:hover:text-white"
+              className="p-1 tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5] hover:text-[#111820] dark:hover:text-white"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             </button>
@@ -391,43 +602,6 @@ export function NetworkRadarView({
         </div>
       )}
 
-      {aiAuditResult && (
-        <section className="bg-white dark:bg-[#101418] border border-[#FF8A00]/60 tui-pane p-4 space-y-2.5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-bold text-[#B45309] dark:text-[#FF8A00]">
-              AI Wi-Fi &amp; LAN Security Report ({aiAuditResult.connectionName} ·{' '}
-              {aiAuditResult.modelUsed} · {aiAuditResult.latencyMs} ms)
-            </span>
-            <div className="flex items-center gap-2">
-              {aiAuditResult.suggestedCommand && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onSendCommandToWorkbench(
-                      aiAuditResult.suggestedCommand!,
-                      'AI Network Audit Command'
-                    )
-                  }
-                  className="px-2.5 py-1 text-[11px] font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white"
-                >
-                  Run in Workbench
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setAiAuditResult(null)}
-                className="px-2 py-1 text-[11px] text-[#64748B] hover:text-[#111820] dark:hover:text-white"
-              >
-                Dismiss
-              </button>
-            </div>
-          </div>
-          <div className="text-[11px] text-[#111820] dark:text-[#E6EDF3] whitespace-pre-wrap leading-relaxed">
-            {mText(aiAuditResult.report)}
-          </div>
-        </section>
-      )}
-
       {/* Sub-Tabs & Auto-Scan / Export Controls */}
       <div className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane px-4 py-2 flex flex-wrap items-center justify-between gap-2">
         <div
@@ -439,17 +613,22 @@ export function NetworkRadarView({
             [
               {
                 id: 'wifi',
-                label: `Wi-Fi Airwaves & Access Points (${overview?.wifiNetworks.length ?? 0})`,
+                label: `Wi-Fi Airwaves (${overview?.wifiNetworks.length ?? 0})`,
                 icon: Radio,
               },
               {
                 id: 'lan',
-                label: `LAN Device Discovery & Port Radar (${overview?.lanDevices.length ?? 0})`,
+                label: `LAN Discovery (${overview?.lanDevices.length ?? 0})`,
                 icon: Network,
               },
               {
                 id: 'sockets',
-                label: `Active Network Socket Listener (${overview?.activeConnections.length ?? 0})`,
+                label: `Active Sockets (${overview?.activeConnections.length ?? 0})`,
+                icon: Activity,
+              },
+              {
+                id: 'servers',
+                label: `Network Servers & Agent (${fleetServers.length})`,
                 icon: Server,
               },
             ] as Array<{
@@ -983,6 +1162,15 @@ export function NetworkRadarView({
                           )}
                           <button
                             type="button"
+                            disabled={addingServer}
+                            onClick={() => handleEnrollLanDevice(dev, known)}
+                            className="inline-flex items-center gap-0.5 px-2 py-1 text-[10px] font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] text-[#0284C7] dark:text-[#FF8A00] hover:bg-[#E0F2FE] dark:hover:bg-[#FF8A00]/15 disabled:opacity-50"
+                          >
+                            <Server className="w-3 h-3" aria-hidden="true" />
+                            <span>Enroll Server</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() =>
                               onSendCommandToWorkbench(
                                 `Test-NetConnection -ComputerName ${dev.ipAddress} -InformationLevel Detailed`,
@@ -1081,6 +1269,553 @@ export function NetworkRadarView({
             </table>
           </div>
         </section>
+      )}
+
+      {/* TAB 4: Network Servers & Installable Client Agent */}
+      {activeTab === 'servers' && (
+        <div className="space-y-4">
+          {/* Add Server Form */}
+          <form
+            onSubmit={handleAddServerSubmit}
+            className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                  Network Server Fleet &amp; Cross-Platform Client Agent Enrollment
+                </h2>
+                <p className="text-[11px] text-[#475569] dark:text-[#8B98A5]">
+                  Register Linux, Windows, or macOS servers on your LAN/WAN, deploy the lightweight zero-dependency client agent, monitor live telemetry, and dispatch queued remote commands.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadFleetServers}
+                disabled={fleetLoading}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] tui-pane border border-[#CBD2D9] dark:border-[#263038] hover:border-[#3FB950]"
+              >
+                <RefreshCw className={`w-3 h-3 ${fleetLoading ? 'animate-spin' : ''}`} />
+                <span>Refresh Fleet</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end text-xs">
+              <label className="sm:col-span-3 block space-y-1">
+                <span className="text-[10px] font-semibold uppercase text-[#475569] dark:text-[#8B98A5]">
+                  Server Name
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={newServerName}
+                  onChange={(e) => setNewServerName(e.target.value)}
+                  placeholder="prod-db-01"
+                  className="w-full px-2.5 py-1.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B]"
+                />
+              </label>
+              <label className="sm:col-span-3 block space-y-1">
+                <span className="text-[10px] font-semibold uppercase text-[#475569] dark:text-[#8B98A5]">
+                  Host / IP Address
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={newServerHost}
+                  onChange={(e) => setNewServerHost(e.target.value)}
+                  placeholder="192.168.1.40"
+                  className="w-full px-2.5 py-1.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B] tabular-nums"
+                />
+              </label>
+              <label className="sm:col-span-2 block space-y-1">
+                <span className="text-[10px] font-semibold uppercase text-[#475569] dark:text-[#8B98A5]">
+                  Operating System
+                </span>
+                <select
+                  value={newServerOs}
+                  onChange={(e) => setNewServerOs(e.target.value as ManagedServerOs)}
+                  className="w-full px-2.5 py-1.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B]"
+                >
+                  <option value="linux">Linux (systemd)</option>
+                  <option value="windows">Windows (Scheduled Task)</option>
+                  <option value="macos">macOS (launchd / Node)</option>
+                  <option value="unknown">Auto / Generic</option>
+                </select>
+              </label>
+              <label className="sm:col-span-2 block space-y-1">
+                <span className="text-[10px] font-semibold uppercase text-[#475569] dark:text-[#8B98A5]">
+                  Role / Group
+                </span>
+                <input
+                  type="text"
+                  value={newServerRole}
+                  onChange={(e) => setNewServerRole(e.target.value)}
+                  placeholder="Compute Node"
+                  className="w-full px-2.5 py-1.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B]"
+                />
+              </label>
+              <div className="sm:col-span-2">
+                <button
+                  type="submit"
+                  disabled={addingServer || !newServerName.trim() || !newServerHost.trim()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] bg-[#0284C7] dark:bg-[#C85A00] text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{addingServer ? 'Adding...' : 'Add Server'}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {/* Fleet Inventory & Selected Server Remote Ops */}
+          {(() => {
+            const selectedServer =
+              fleetServers.find((s) => s.id === selectedServerId) ?? fleetServers[0] ?? null;
+
+            return (
+              <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+                {/* Left: Managed Servers List */}
+                <section className="xl:col-span-6 bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-[#CBD2D9] dark:border-[#263038] bg-[#EAECE8] dark:bg-[#161D24] flex items-center justify-between text-xs">
+                    <span className="font-display font-bold text-[#111820] dark:text-[#E6EDF3]">
+                      Enrolled Fleet Inventory ({fleetServers.length})
+                    </span>
+                    <span className="text-[11px] text-[#475569] dark:text-[#8B98A5] tabular-nums">
+                      {fleetServers.filter((s) => s.online).length} Online ·{' '}
+                      {fleetServers.filter((s) => !s.online).length} Offline
+                    </span>
+                  </div>
+
+                  {fleetServers.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-[#64748B] dark:text-[#8B98A5]">
+                      No network servers registered yet. Add one above or click <strong>Enroll Server</strong> on any discovered LAN host.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#CBD2D9] dark:divide-[#263038]">
+                      {fleetServers.map((srv) => {
+                        const isSelected = selectedServer?.id === srv.id;
+                        const t = srv.telemetry;
+                        return (
+                          <div
+                            key={srv.id}
+                            onClick={() => setSelectedServerId(srv.id)}
+                            className={`p-3.5 space-y-2.5 cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-[#F0F9FF] dark:bg-[#141A21]'
+                                : 'hover:bg-[#F8FAFC] dark:hover:bg-[#161D24]/50'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-bold uppercase tui-pane border ${
+                                    srv.online
+                                      ? 'border-[#3FB950] text-[#1E6F3C] dark:text-[#3FB950] bg-[#ECFDF5] dark:bg-[#0F2417]'
+                                      : 'border-[#94A3B8] text-[#475569] dark:text-[#8B98A5]'
+                                  }`}
+                                >
+                                  {srv.online ? 'ONLINE' : 'OFFLINE'}
+                                </span>
+                                <span className="font-bold text-xs text-[#111820] dark:text-[#E6EDF3] truncate">
+                                  {srv.name}
+                                </span>
+                                <span className="px-1.5 py-0.5 text-[10px] uppercase tui-pane border border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5]">
+                                  {srv.os}
+                                </span>
+                              </div>
+                              <span className="text-[11px] font-semibold text-[#0284C7] dark:text-[#58A6FF] tabular-nums">
+                                {mIp(srv.host)}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569] dark:text-[#8B98A5] tabular-nums">
+                              <span>
+                                Role: {srv.role} · Token:{' '}
+                                <code className="text-[#111820] dark:text-[#E6EDF3]">
+                                  {srv.tokenPreview}
+                                </code>
+                              </span>
+                              <span>
+                                {srv.lastSeenAt
+                                  ? `Last seen: ${new Date(srv.lastSeenAt).toLocaleTimeString()}`
+                                  : 'Awaiting first check-in'}
+                              </span>
+                            </div>
+
+                            {t && (
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[10px] tabular-nums">
+                                <div className="p-1.5 border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F] space-y-1">
+                                  <div className="flex justify-between">
+                                    <span>CPU</span>
+                                    <span className="font-bold">{t.cpuPct}%</span>
+                                  </div>
+                                  <div className="h-1 bg-[#E2E8F0] dark:bg-[#1E293B]">
+                                    <div
+                                      className="h-full bg-[#0284C7] dark:bg-[#FF8A00]"
+                                      style={{ width: `${Math.min(100, Math.max(0, t.cpuPct))}%` }}
+                                    />
+                                  </div>
+                                </div>
+                                <div className="p-1.5 border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F] space-y-1">
+                                  <div className="flex justify-between">
+                                    <span>RAM</span>
+                                    <span className="font-bold">{t.ramPct}%</span>
+                                  </div>
+                                  <div className="h-1 bg-[#E2E8F0] dark:bg-[#1E293B]">
+                                    <div
+                                      className="h-full bg-[#1E6F3C] dark:bg-[#3FB950]"
+                                      style={{ width: `${Math.min(100, Math.max(0, t.ramPct))}%` }}
+                                    />
+                                  </div>
+                                </div>
+                                <div className="p-1.5 border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F] truncate">
+                                  <span className="block text-[#64748B]">UPTIME</span>
+                                  <span className="font-bold text-[#111820] dark:text-[#E6EDF3]">
+                                    {Math.floor(t.uptimeSeconds / 3600)}h{' '}
+                                    {Math.floor((t.uptimeSeconds % 3600) / 60)}m
+                                  </span>
+                                </div>
+                                <div className="p-1.5 border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F] truncate">
+                                  <span className="block text-[#64748B]">AGENT / GPU</span>
+                                  <span className="font-bold text-[#111820] dark:text-[#E6EDF3] truncate">
+                                    v{t.agentVersion}
+                                    {t.gpuName ? ` · ${t.gpuName}` : ''}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+
+                            {t?.disks && t.disks.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 text-[10px] text-[#475569] dark:text-[#8B98A5] tabular-nums">
+                                {t.disks.slice(0, 3).map((d) => (
+                                  <span
+                                    key={d.mount}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F]"
+                                  >
+                                    <HardDrive className="w-2.5 h-2.5" />
+                                    {d.mount}: {d.freeGb} GB free ({d.usedPct}%)
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            <div
+                              className="flex flex-wrap items-center gap-1.5 pt-1"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleOpenInstallerForServer(srv.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] text-[#0284C7] dark:text-[#FF8A00] hover:bg-[#E0F2FE] dark:hover:bg-[#FF8A00]/15"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>Install Client Agent</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRotateToken(srv.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] tui-pane border border-[#CBD2D9] dark:border-[#263038] hover:border-[#58A6FF]"
+                              >
+                                <KeyRound className="w-3 h-3" />
+                                <span>Rotate Token</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteServer(srv)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[10px] tui-pane border border-[#F85149]/50 text-[#B91C1C] dark:text-[#F85149] hover:bg-[#F85149]/10"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Remove</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                {/* Right: Selected Server Remote Task Queue & Installer Bundle */}
+                <div className="xl:col-span-6 space-y-4">
+                  {/* Remote Command Queue */}
+                  <section className="bg-white dark:bg-[#101418] border border-[#CBD2D9] dark:border-[#263038] tui-pane p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#CBD2D9] dark:border-[#263038] pb-2">
+                      <div>
+                        <h3 className="font-display text-xs font-bold text-[#111820] dark:text-[#E6EDF3]">
+                          Remote Command Queue
+                          {selectedServer ? ` · ${selectedServer.name}` : ''}
+                        </h3>
+                        <p className="text-[11px] text-[#475569] dark:text-[#8B98A5]">
+                          Commands run through MoneyDeck guardrails and execute on the agent&apos;s next heartbeat.
+                        </p>
+                      </div>
+                      {selectedServer && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenInstallerForServer(selectedServer.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold tui-pane border border-[#CBD2D9] dark:border-[#263038] hover:border-[#3FB950]"
+                        >
+                          <Terminal className="w-3 h-3" />
+                          <span>{showInstallerPanel ? 'Refresh Installer' : 'Installer Bundle'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {!selectedServer ? (
+                      <p className="text-xs text-[#64748B] dark:text-[#8B98A5]">
+                        Select a managed server on the left to queue remote commands or view task execution logs.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap gap-1.5 text-[10px]">
+                          {(
+                            [
+                              { label: 'Hostname & OS', cmd: 'hostname && uname -a' },
+                              {
+                                label: 'Disk Usage',
+                                cmd:
+                                  selectedServer.os === 'windows'
+                                    ? 'Get-PSDrive -PSProvider FileSystem | Select-Object Name,Used,Free'
+                                    : 'df -hT',
+                              },
+                              {
+                                label: 'Active Services',
+                                cmd:
+                                  selectedServer.os === 'windows'
+                                    ? 'Get-Service | Where-Object {$_.Status -eq "Running"} | Select-Object -First 20 Name,DisplayName'
+                                    : 'systemctl list-units --type=service --state=running --no-pager | head -n 25',
+                              },
+                            ] as const
+                          ).map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              disabled={queueingTask}
+                              onClick={() =>
+                                handleQueueTask(selectedServer.id, preset.cmd, preset.label)
+                              }
+                              className="px-2 py-1 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0B0F13] hover:border-[#0284C7] dark:hover:border-[#FF8A00]"
+                            >
+                              + {preset.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleQueueTask(
+                              selectedServer.id,
+                              remoteCmdInput,
+                              remoteCmdLabel || undefined
+                            );
+                          }}
+                          className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs"
+                        >
+                          <input
+                            type="text"
+                            value={remoteCmdLabel}
+                            onChange={(e) => setRemoteCmdLabel(e.target.value)}
+                            placeholder="Label (optional)"
+                            className="sm:col-span-3 px-2.5 py-1.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B]"
+                          />
+                          <input
+                            type="text"
+                            value={remoteCmdInput}
+                            onChange={(e) => setRemoteCmdInput(e.target.value)}
+                            placeholder="Shell / PowerShell command to dispatch..."
+                            className="sm:col-span-7 px-2.5 py-1.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={queueingTask || !remoteCmdInput.trim()}
+                            className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 font-semibold tui-pane border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-50"
+                          >
+                            <Send className="w-3 h-3" />
+                            <span>Queue</span>
+                          </button>
+                        </form>
+
+                        <div className="space-y-2 max-h-64 overflow-y-auto console-scroll">
+                          {selectedServer.tasks.length === 0 ? (
+                            <p className="text-[11px] text-[#64748B] dark:text-[#8B98A5]">
+                              No remote commands queued yet for {selectedServer.name}.
+                            </p>
+                          ) : (
+                            selectedServer.tasks.map((task) => (
+                              <div
+                                key={task.id}
+                                className="p-2.5 border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] space-y-1 text-[11px]"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-semibold text-[#111820] dark:text-[#E6EDF3]">
+                                    {task.label} ·{' '}
+                                    <code className="text-[10px] text-[#0284C7] dark:text-[#58A6FF]">
+                                      {task.command}
+                                    </code>
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 text-[10px] font-bold uppercase border ${
+                                      task.status === 'completed'
+                                        ? 'border-[#3FB950] text-[#1E6F3C] dark:text-[#3FB950]'
+                                        : task.status === 'failed'
+                                          ? 'border-[#F85149] text-[#B91C1C] dark:text-[#F85149]'
+                                          : 'border-[#D29922] text-[#B45309] dark:text-[#D29922]'
+                                    }`}
+                                  >
+                                    {task.status}
+                                    {task.exitCode !== null && task.exitCode !== undefined
+                                      ? ` (exit ${task.exitCode})`
+                                      : ''}
+                                  </span>
+                                </div>
+                                {(task.stdout || task.stderr) && (
+                                  <pre className="p-2 bg-white dark:bg-[#050709] border border-[#CBD2D9] dark:border-[#263038] text-[10px] overflow-x-auto max-h-28 console-scroll whitespace-pre-wrap">
+                                    {task.stdout || ''}
+                                    {task.stderr ? `\n[stderr] ${task.stderr}` : ''}
+                                  </pre>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </section>
+
+                  {/* Install Client Agent Panel */}
+                  {showInstallerPanel && selectedServer && (
+                    <section className="bg-white dark:bg-[#101418] border border-[#0284C7] dark:border-[#FF8A00] tui-pane p-4 space-y-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="font-display text-xs font-bold text-[#0284C7] dark:text-[#FF8A00]">
+                            Install Client Agent · {selectedServer.name}
+                          </h3>
+                          <p className="text-[11px] text-[#475569] dark:text-[#8B98A5]">
+                            Zero-dependency Node ESM agent with systemd / Task Scheduler auto-start.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadServerZip(selectedServer)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold tui-pane border border-[#0284C7] dark:border-[#FF8A00] bg-[#0284C7] dark:bg-[#C85A00] text-white hover:opacity-90"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download Client ZIP</span>
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-end gap-2">
+                        <label className="flex-1 min-w-[200px] block space-y-1">
+                          <span className="text-[10px] font-semibold uppercase text-[#475569] dark:text-[#8B98A5]">
+                            Controller URL (reachable from remote server)
+                          </span>
+                          <input
+                            type="text"
+                            value={controllerUrlInput}
+                            onChange={(e) => setControllerUrlInput(e.target.value)}
+                            placeholder="http://192.168.1.10:3000"
+                            className="w-full px-2.5 py-1.5 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B]"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          disabled={installerLoading}
+                          onClick={() =>
+                            handleOpenInstallerForServer(selectedServer.id, controllerUrlInput)
+                          }
+                          className="px-3 py-1.5 text-[11px] font-semibold tui-pane border border-[#CBD2D9] dark:border-[#263038] hover:border-[#0284C7] dark:hover:border-[#FF8A00]"
+                        >
+                          {installerLoading ? 'Loading...' : 'Reload Scripts'}
+                        </button>
+                      </div>
+
+                      {installerInfo && (
+                        <div className="space-y-2.5">
+                          <div className="grid grid-cols-1 gap-2">
+                            <div className="p-2 border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] space-y-1">
+                              <div className="flex items-center justify-between text-[10px] font-bold">
+                                <span>WINDOWS POWERSHELL 1-LINER</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyText(
+                                      installerInfo.windowsOneLiner,
+                                      'Windows PowerShell 1-liner'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 text-[#0284C7] dark:text-[#FF8A00] hover:underline"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy</span>
+                                </button>
+                              </div>
+                              <code className="block text-[10px] break-all text-[#111820] dark:text-[#E6EDF3]">
+                                {installerInfo.windowsOneLiner}
+                              </code>
+                            </div>
+
+                            <div className="p-2 border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] space-y-1">
+                              <div className="flex items-center justify-between text-[10px] font-bold">
+                                <span>LINUX / MACOS BASH 1-LINER</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyText(
+                                      installerInfo.linuxOneLiner,
+                                      'Linux Bash 1-liner'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 text-[#0284C7] dark:text-[#FF8A00] hover:underline"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy</span>
+                                </button>
+                              </div>
+                              <code className="block text-[10px] break-all text-[#111820] dark:text-[#E6EDF3]">
+                                {installerInfo.linuxOneLiner}
+                              </code>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 border-b border-[#CBD2D9] dark:border-[#263038] pb-1.5 text-[11px]">
+                            {(
+                              [
+                                { id: 'windows', label: 'install-windows.ps1' },
+                                { id: 'linux', label: 'install-linux.sh' },
+                                { id: 'agent', label: 'moneydeck-agent.mjs' },
+                              ] as const
+                            ).map((st) => (
+                              <button
+                                key={st.id}
+                                type="button"
+                                onClick={() => setInstallerScriptTab(st.id)}
+                                className={`px-2 py-1 border text-[10px] ${
+                                  installerScriptTab === st.id
+                                    ? 'border-[#0284C7] dark:border-[#FF8A00] font-bold text-[#0284C7] dark:text-[#FF8A00]'
+                                    : 'border-transparent text-[#64748B] dark:text-[#8B98A5]'
+                                }`}
+                              >
+                                {st.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <pre className="p-2.5 bg-[#F8FAFC] dark:bg-[#07090B] border border-[#CBD2D9] dark:border-[#263038] text-[10px] max-h-48 overflow-auto console-scroll">
+                            {installerScriptTab === 'windows'
+                              ? installerInfo.windowsScript
+                              : installerScriptTab === 'linux'
+                                ? installerInfo.linuxScript
+                                : installerInfo.agentSource}
+                          </pre>
+                        </div>
+                      )}
+                    </section>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+        </div>
       )}
     </div>
   );

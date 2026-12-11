@@ -226,9 +226,9 @@ export async function listSystemServices(): Promise<{
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          'Get-Service | Select-Object -First 80 Name,DisplayName,Status,StartType | ConvertTo-Json -Compress',
+          "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Service | Select-Object Name,DisplayName,@{N='Status';E={[string]$_.State}},@{N='StartType';E={[string]$_.StartMode}} | ConvertTo-Json -Compress",
         ],
-        execOpts()
+        execOpts({ maxBuffer: 2 * 1024 * 1024 })
       );
       const parsed = JSON.parse(stdout || '[]');
       const arr = Array.isArray(parsed) ? parsed : [parsed];
@@ -237,17 +237,29 @@ export async function listSystemServices(): Promise<{
         4: 'Running',
         7: 'Paused',
       };
+      const startTypeMap: Record<string, string> = {
+        Auto: 'Automatic',
+        Manual: 'Manual',
+        Disabled: 'Disabled',
+        '2': 'Automatic',
+        '3': 'Manual',
+        '4': 'Disabled',
+      };
       const services: ServiceEntry[] = arr
         .filter((s) => s && typeof s.Name === 'string')
-        .map((s) => ({
-          name: String(s.Name),
-          displayName: String(s.DisplayName ?? s.Name),
-          status:
-            typeof s.Status === 'number'
-              ? statusMap[s.Status] ?? 'Unknown'
-              : (String(s.Status) as ServiceEntry['status']) || 'Unknown',
-          startType: String(s.StartType ?? 'Manual'),
-        }));
+        .map((s) => {
+          const rawStart = String(s.StartType ?? 'Manual');
+          return {
+            name: String(s.Name),
+            displayName: String(s.DisplayName ?? s.Name),
+            status:
+              typeof s.Status === 'number'
+                ? statusMap[s.Status] ?? 'Unknown'
+                : (String(s.Status) as ServiceEntry['status']) || 'Unknown',
+            startType: startTypeMap[rawStart] ?? rawStart,
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
       return { platform: 'win32', canControl: true, services };
     } catch {
       return {

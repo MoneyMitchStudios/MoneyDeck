@@ -12,6 +12,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { formatGeminiModelLabel } from '../lib/geminiModels';
 import { buildWindowsLauncherScript } from '../lib/policyEngine';
 import {
   LOCAL_IIS_SETUP_SECTIONS,
@@ -313,15 +314,17 @@ export function AuditSetupView({
               onChange={(e) => setDiagTarget(e.target.value)}
               className="tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#0A0D0F] px-2.5 py-1 text-[11px] text-[#111820] dark:text-[#E6EDF3]"
             >
-              {connections.map((conn) => (
-                <optgroup key={conn.id} label={conn.name}>
-                  {conn.models.map((m) => (
-                    <option key={`${conn.id}::${m}`} value={`${conn.id}::${m}`}>
-                      {m}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
+              {connections
+                .filter((conn) => conn.models.length > 0)
+                .map((conn) => (
+                  <optgroup key={conn.id} label={conn.name}>
+                    {conn.models.map((m) => (
+                      <option key={`${conn.id}::${m}`} value={`${conn.id}::${m}`}>
+                        {conn.provider === 'gemini' ? formatGeminiModelLabel(m) : m}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
             </select>
             <button
               type="button"

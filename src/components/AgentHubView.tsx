@@ -101,7 +101,7 @@ export function AgentHubView({
   const [newPipeDesc, setNewPipeDesc] = useState('');
   const [newPipeSteps, setNewPipeSteps] = useState<Array<{ agentId: string; instruction: string }>>([
     { agentId: 'agent-architect', instruction: 'Draft the solution and command.' },
-    { agentId: 'agent-security', instruction: 'Audit the draft for safety and least privilege.' },
+    { agentId: 'agent-auditor', instruction: 'Audit the draft for safety and least privilege.' },
   ]);
 
   // RAG & Memory state
@@ -136,6 +136,19 @@ export function AgentHubView({
   // MCP state
   const [mcpServers, setMcpServers] = useState<McpToolServer[]>([]);
   const [probingMcpId, setProbingMcpId] = useState<string | null>(null);
+  const [activeMcpCall, setActiveMcpCall] = useState<{
+    serverId: string;
+    toolName: string;
+  } | null>(null);
+  const [mcpArgsText, setMcpArgsText] = useState('{}');
+  const [callingMcpTool, setCallingMcpTool] = useState(false);
+  const [mcpCallOutput, setMcpCallOutput] = useState<{
+    serverId: string;
+    toolName: string;
+    ok: boolean;
+    output: string;
+    durationMs: number;
+  } | null>(null);
   const [mcpFormOpen, setMcpFormOpen] = useState(false);
   const [mcpName, setMcpName] = useState('');
   const [mcpTransport, setMcpTransport] = useState<McpToolServer['transport']>('stdio');
@@ -729,6 +742,19 @@ export function AgentHubView({
                       Live Tool-Use Execution Trace ({autoResult.steps.length} steps ·{' '}
                       {autoResult.agentName})
                     </h3>
+                    {autoResult.planningEngine && (
+                      <span
+                        className={`px-1.5 py-0.5 text-[10px] font-bold uppercase border ${
+                          autoResult.planningEngine === 'gemini-function-calling'
+                            ? 'border-[#3FB950] text-[#1E6F3C] dark:text-[#3FB950] bg-[#ECFDF5] dark:bg-[#0F2417]'
+                            : 'border-[#CBD2D9] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5]'
+                        }`}
+                      >
+                        {autoResult.planningEngine === 'gemini-function-calling'
+                          ? 'Gemini Function Calling'
+                          : 'Deterministic Plan'}
+                      </span>
+                    )}
                   </div>
                   <span className="text-[11px] text-[#64748B] dark:text-[#8B98A5] tabular-nums">
                     {autoResult.connectionName} · {autoResult.modelUsed} ·{' '}
@@ -1637,16 +1663,114 @@ export function AgentHubView({
                         {srv.lastProbeMessage}
                       </p>
                       {srv.discoveredTools && srv.discoveredTools.length > 0 && (
-                        <div className="flex flex-wrap gap-1 pt-0.5">
-                          {srv.discoveredTools.slice(0, 12).map((t) => (
-                            <span
-                              key={t.name}
-                              title={t.description || t.name}
-                              className="px-1.5 py-0.5 text-[10px] border border-[#3FB950]/50 bg-white/80 dark:bg-[#07090B] text-[#111820] dark:text-[#E6EDF3]"
-                            >
-                              {t.name}
-                            </span>
-                          ))}
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex flex-wrap gap-1">
+                            {srv.discoveredTools.slice(0, 12).map((t) => {
+                              const isSelected =
+                                activeMcpCall?.serverId === srv.id &&
+                                activeMcpCall?.toolName === t.name;
+                              return (
+                                <button
+                                  key={t.name}
+                                  type="button"
+                                  title={`${t.description || t.name} (Click to invoke via tools/call)`}
+                                  onClick={() => {
+                                    setActiveMcpCall(
+                                      isSelected ? null : { serverId: srv.id, toolName: t.name }
+                                    );
+                                    setMcpArgsText('{}');
+                                  }}
+                                  className={`px-1.5 py-0.5 text-[10px] border transition-colors ${
+                                    isSelected
+                                      ? 'border-[#0284C7] dark:border-[#FF8A00] bg-[#E0F2FE] dark:bg-[#FF8A00]/20 text-[#0369A1] dark:text-[#FF8A00] font-bold'
+                                      : 'border-[#3FB950]/50 bg-white/80 dark:bg-[#07090B] text-[#111820] dark:text-[#E6EDF3] hover:border-[#0284C7] dark:hover:border-[#FF8A00]'
+                                  }`}
+                                >
+                                  ▶ {t.name}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {activeMcpCall?.serverId === srv.id && (
+                            <div className="p-2 border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#07090B] space-y-1.5 text-[#111820] dark:text-[#E6EDF3]">
+                              <div className="flex items-center justify-between gap-2 text-[10px]">
+                                <span className="font-bold">
+                                  Invoke MCP Tool: <code>{activeMcpCall.toolName}</code>
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={callingMcpTool}
+                                  onClick={async () => {
+                                    if (!activeMcpCall) return;
+                                    let parsedArgs: Record<string, unknown> = {};
+                                    try {
+                                      const raw = JSON.parse(mcpArgsText || '{}');
+                                      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                                        parsedArgs = raw as Record<string, unknown>;
+                                      }
+                                    } catch {
+                                      setMcpCallOutput({
+                                        serverId: srv.id,
+                                        toolName: activeMcpCall.toolName,
+                                        ok: false,
+                                        output: 'Invalid JSON arguments.',
+                                        durationMs: 0,
+                                      });
+                                      return;
+                                    }
+                                    setCallingMcpTool(true);
+                                    try {
+                                      const res = await api.callMcpTool(
+                                        token,
+                                        srv.id,
+                                        activeMcpCall.toolName,
+                                        parsedArgs
+                                      );
+                                      setMcpCallOutput({
+                                        serverId: srv.id,
+                                        toolName: res.toolName,
+                                        ok: res.ok,
+                                        output: res.output || res.error || '(empty output)',
+                                        durationMs: res.durationMs,
+                                      });
+                                      onRefreshAudit();
+                                    } catch (err) {
+                                      setMcpCallOutput({
+                                        serverId: srv.id,
+                                        toolName: activeMcpCall.toolName,
+                                        ok: false,
+                                        output:
+                                          err instanceof ApiError
+                                            ? err.message
+                                            : 'MCP tool call failed.',
+                                        durationMs: 0,
+                                      });
+                                    } finally {
+                                      setCallingMcpTool(false);
+                                    }
+                                  }}
+                                  className="px-2 py-0.5 font-semibold border border-[#1E6F3C] dark:border-[#3FB950] bg-[#1E6F3C] dark:bg-[#238636] text-white disabled:opacity-50"
+                                >
+                                  {callingMcpTool ? 'Calling...' : 'Run tools/call'}
+                                </button>
+                              </div>
+                              <input
+                                type="text"
+                                value={mcpArgsText}
+                                onChange={(e) => setMcpArgsText(e.target.value)}
+                                placeholder='{"path": "."}'
+                                aria-label="MCP tool JSON arguments"
+                                className="w-full px-2 py-1 text-[10px] border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] font-mono"
+                              />
+                              {mcpCallOutput?.serverId === srv.id && (
+                                <pre className="p-2 text-[10px] max-h-32 overflow-auto console-scroll border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#101418] whitespace-pre-wrap">
+                                  [{mcpCallOutput.ok ? 'OK' : 'ERR'} · {mcpCallOutput.durationMs}ms]{' '}
+                                  {mcpCallOutput.output}
+                                </pre>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1654,10 +1778,10 @@ export function AgentHubView({
 
                   <div className="space-y-1">
                     <p className="text-[10px] text-[#64748B] dark:text-[#8B98A5]">
-                      Allowed Agents (click to toggle):
+                      Allowed Agents ({srv.allowedAgentIds.length}/{agents.length} · click to toggle):
                     </p>
-                    <div className="flex flex-wrap gap-1">
-                      {agents.slice(0, 6).map((ag) => {
+                    <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto console-scroll pr-1">
+                      {agents.map((ag) => {
                         const allowed = srv.allowedAgentIds.includes(ag.id);
                         return (
                           <button

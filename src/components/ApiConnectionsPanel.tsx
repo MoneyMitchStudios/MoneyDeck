@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
 import { Globe, Plus, RefreshCw, Trash2, Wifi, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import {
+  DEEP_THINK_TIER_ROW,
+  GEMINI_MODEL_CATALOG,
+  GEMINI_MODEL_META_BY_ID,
+} from '../lib/geminiModels';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useToast } from '../lib/ToastContext';
 import type {
@@ -43,6 +48,7 @@ export function ApiConnectionsPanel({
   const [discoveringId, setDiscoveringId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ApiConnectionTestResult>>({});
   const [newModelInputs, setNewModelInputs] = useState<Record<string, string>>({});
+  const [showGeminiTierMatrix, setShowGeminiTierMatrix] = useState(false);
 
   // Create form state
   const [name, setName] = useState('');
@@ -511,58 +517,126 @@ export function ApiConnectionsPanel({
                 </div>
               </div>
 
-              {/* Models Strip & Quick Add Model */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                {conn.models.map((modelId) => (
-                  <span
-                    key={modelId}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] text-[#111820] dark:text-[#C9D1D9]"
-                  >
-                    <span>{modelId}</span>
-                    {conn.models.length > 1 && (
+              {/* Models Strip & Quick Add Model (hidden for Gemini when API key is not configured in setup) */}
+              {conn.provider === 'gemini' && conn.envVarName && !conn.secretConfigured ? (
+                <div className="px-3 py-2 text-[11px] tui-pane border border-dashed border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] text-[#475569] dark:text-[#8B98A5]">
+                  Gemini models are hidden until <code className="font-semibold text-[#111820] dark:text-[#E6EDF3]">{conn.envVarName}</code> is configured in host setup (<code>.env</code>).
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {conn.models.map((modelId) => {
+                      const meta = conn.provider === 'gemini' ? GEMINI_MODEL_META_BY_ID[modelId] : undefined;
+                      return (
+                        <span
+                          key={modelId}
+                          title={
+                            meta
+                              ? `${meta.name} — ${meta.role} | Free: ${meta.freeTier} · Pro: ${meta.proTier} · Ultra: ${meta.ultraTier}`
+                              : modelId
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] text-[#111820] dark:text-[#C9D1D9]"
+                        >
+                          <span>{meta ? `${meta.name} (${modelId})` : modelId}</span>
+                          {conn.models.length > 1 && (
+                            <button
+                              type="button"
+                              disabled={busyId === conn.id}
+                              onClick={() => handleRemoveModel(conn, modelId)}
+                              aria-label={`Remove model ${modelId} from ${conn.name}`}
+                              className="text-[#64748B] hover:text-[#B91C1C] dark:hover:text-[#F85149] ml-0.5"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
+
+                    <div className="inline-flex items-center gap-1 ml-1">
+                      <label htmlFor={`add-model-${conn.id}`} className="sr-only">
+                        Add model ID to {conn.name}
+                      </label>
+                      <input
+                        id={`add-model-${conn.id}`}
+                        type="text"
+                        value={newModelInputs[conn.id] ?? ''}
+                        onChange={(e) =>
+                          setNewModelInputs((prev) => ({ ...prev, [conn.id]: e.target.value }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddModel(conn);
+                          }
+                        }}
+                        placeholder="+ model id"
+                        className="w-36 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#07090B] px-2 py-0.5 text-[11px] text-[#111820] dark:text-[#E6EDF3]"
+                      />
                       <button
                         type="button"
-                        disabled={busyId === conn.id}
-                        onClick={() => handleRemoveModel(conn, modelId)}
-                        aria-label={`Remove model ${modelId} from ${conn.name}`}
-                        className="text-[#64748B] hover:text-[#B91C1C] dark:hover:text-[#F85149] ml-0.5"
+                        disabled={busyId === conn.id || !(newModelInputs[conn.id] ?? '').trim()}
+                        onClick={() => handleAddModel(conn)}
+                        className="px-2 py-0.5 text-[11px] font-medium tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#161D24] text-[#111820] dark:text-[#E6EDF3] disabled:opacity-40 whitespace-nowrap"
                       >
-                        <X className="w-3 h-3" />
+                        Add
                       </button>
-                    )}
-                  </span>
-                ))}
+                    </div>
+                  </div>
 
-                <div className="inline-flex items-center gap-1 ml-1">
-                  <label htmlFor={`add-model-${conn.id}`} className="sr-only">
-                    Add model ID to {conn.name}
-                  </label>
-                  <input
-                    id={`add-model-${conn.id}`}
-                    type="text"
-                    value={newModelInputs[conn.id] ?? ''}
-                    onChange={(e) =>
-                      setNewModelInputs((prev) => ({ ...prev, [conn.id]: e.target.value }))
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        handleAddModel(conn);
-                      }
-                    }}
-                    placeholder="+ model id"
-                    className="w-36 tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#07090B] px-2 py-0.5 text-[11px] text-[#111820] dark:text-[#E6EDF3]"
-                  />
-                  <button
-                    type="button"
-                    disabled={busyId === conn.id || !(newModelInputs[conn.id] ?? '').trim()}
-                    onClick={() => handleAddModel(conn)}
-                    className="px-2 py-0.5 text-[11px] font-medium tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#161D24] text-[#111820] dark:text-[#E6EDF3] disabled:opacity-40 whitespace-nowrap"
-                  >
-                    Add
-                  </button>
+                  {conn.provider === 'gemini' && (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowGeminiTierMatrix((prev) => !prev)}
+                        className="text-[11px] font-medium text-[#0284C7] dark:text-[#58A6FF] hover:underline"
+                      >
+                        {showGeminiTierMatrix
+                          ? 'Hide Active Gemini Model Availability by Tier'
+                          : 'View Active Gemini Model Availability by Tier (Free / Pro / Ultra)'}
+                      </button>
+                      {showGeminiTierMatrix && (
+                        <div className="overflow-x-auto border border-[#CBD2D9] dark:border-[#263038] bg-white dark:bg-[#080B0E]">
+                          <table className="w-full text-left text-[10px] border-collapse">
+                            <thead>
+                              <tr className="border-b border-[#CBD2D9] dark:border-[#263038] bg-[#F1F5F9] dark:bg-[#12171D] text-[#475569] dark:text-[#8B98A5] uppercase">
+                                <th className="px-2.5 py-1.5">Model / Engine</th>
+                                <th className="px-2.5 py-1.5">Role</th>
+                                <th className="px-2.5 py-1.5">Free ($0)</th>
+                                <th className="px-2.5 py-1.5">AI Pro ($19.99)</th>
+                                <th className="px-2.5 py-1.5">AI Ultra ($99.99–$199.99)</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#E2E8F0] dark:divide-[#1E262E]">
+                              {GEMINI_MODEL_CATALOG.map((m) => (
+                                <tr key={m.id}>
+                                  <td className="px-2.5 py-1.5 font-semibold text-[#111820] dark:text-[#E6EDF3] whitespace-nowrap">
+                                    {m.name}
+                                    <div className="text-[9px] font-normal text-[#64748B] dark:text-[#8B98A5]">{m.id}</div>
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-[#334155] dark:text-[#C9D1D9]">{m.role}</td>
+                                  <td className="px-2.5 py-1.5 text-[#475569] dark:text-[#8B98A5]">{m.freeTier}</td>
+                                  <td className="px-2.5 py-1.5 text-[#475569] dark:text-[#8B98A5]">{m.proTier}</td>
+                                  <td className="px-2.5 py-1.5 text-[#1E6F3C] dark:text-[#3FB950]">{m.ultraTier}</td>
+                                </tr>
+                              ))}
+                              <tr>
+                                <td className="px-2.5 py-1.5 font-semibold text-[#111820] dark:text-[#E6EDF3] whitespace-nowrap">
+                                  {DEEP_THINK_TIER_ROW.name}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-[#334155] dark:text-[#C9D1D9]">{DEEP_THINK_TIER_ROW.role}</td>
+                                <td className="px-2.5 py-1.5 text-[#475569] dark:text-[#8B98A5]">{DEEP_THINK_TIER_ROW.freeTier}</td>
+                                <td className="px-2.5 py-1.5 text-[#475569] dark:text-[#8B98A5]">{DEEP_THINK_TIER_ROW.proTier}</td>
+                                <td className="px-2.5 py-1.5 text-[#1E6F3C] dark:text-[#3FB950]">{DEEP_THINK_TIER_ROW.ultraTier}</td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-              </div>
+              )}
 
               {probe && (
                 <div

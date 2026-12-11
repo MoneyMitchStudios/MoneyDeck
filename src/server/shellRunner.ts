@@ -17,13 +17,16 @@ const execFileAsync = promisify(execFile);
 const EXEC_TIMEOUT_MS = 10_000;
 const EXEC_MAX_BUFFER = 256 * 1024;
 
+const PS_UTF8_PREFIX =
+  '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ';
+
 function writeTempPs1Script(scriptBody: string): string {
   const tempPath = path.join(
     os.tmpdir(),
     `moneydeck-cmd-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.ps1`
   );
-  // UTF-8 BOM ensures Windows PowerShell 5.1 parses Polish/Unicode characters cleanly
-  fs.writeFileSync(tempPath, `\uFEFF${scriptBody}\r\n`, 'utf8');
+  // UTF-8 BOM + UTF-8 output encoding ensures Windows PowerShell 5.1 parses and outputs Polish/Unicode cleanly
+  fs.writeFileSync(tempPath, `\uFEFF${PS_UTF8_PREFIX}\r\n${scriptBody}\r\n`, 'utf8');
   return tempPath;
 }
 
@@ -201,7 +204,7 @@ export async function executePowerShellCommand(params: {
             tempScriptPath = writeTempPs1Script(trimmed);
             return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', tempScriptPath];
           })()
-        : ['-NoProfile', '-NonInteractive', '-Command', trimmed];
+        : ['-NoProfile', '-NonInteractive', '-Command', `${PS_UTF8_PREFIX}${trimmed}`];
       const res = await runSafeExecFile(
         pwshBin,
         psArgs,
@@ -569,7 +572,7 @@ export function startStreamingPowerShellCommand(params: {
       tempScriptPath = writeTempPs1Script(trimmed);
       spawnArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', tempScriptPath];
     } else {
-      spawnArgs = ['-NoProfile', '-NonInteractive', '-Command', trimmed];
+      spawnArgs = ['-NoProfile', '-NonInteractive', '-Command', `${PS_UTF8_PREFIX}${trimmed}`];
     }
     child = spawn(bin, spawnArgs, {
       cwd: safeCwd,

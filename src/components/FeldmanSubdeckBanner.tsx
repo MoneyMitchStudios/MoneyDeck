@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef } from 'react';
-import { Crosshair } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Bot, ChevronDown, ChevronUp, Crosshair } from 'lucide-react';
+import { api } from '../lib/api';
 import { useIsDarkTheme } from '../lib/useIsDarkTheme';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useTelemetryStore } from '../lib/TelemetryContext';
+import { PanelAiAuditDrawer } from './PanelAiAuditDrawer';
 import {
   buildSubdeckVisualModel,
   type MatrixCellLevel,
@@ -17,6 +19,7 @@ import type {
   AuditEntry,
   ExecutionMode,
   NetworkRadarOverview,
+  ReasoningPreset,
   ResourceSnapshot,
   SavedScript,
   ScheduledJob,
@@ -43,6 +46,9 @@ interface FeldmanSubdeckBannerProps {
   connections: ApiConnectionConfig[];
   aiUsage: AiUsageTelemetry | null;
   commandHistory: ShellExecutionResult[];
+  defaultReasoningPreset?: ReasoningPreset;
+  onSendCommandToWorkbench?: (command: string, label?: string) => void;
+  onAuditUpdated?: () => void;
   onOpen3dHud: () => void;
 }
 
@@ -82,8 +88,35 @@ export function FeldmanSubdeckBanner({
   connections,
   aiUsage,
   commandHistory,
+  defaultReasoningPreset = 'balanced',
+  onSendCommandToWorkbench,
+  onAuditUpdated,
   onOpen3dHud,
 }: FeldmanSubdeckBannerProps) {
+  const [aiAuditOpen, setAiAuditOpen] = useState(false);
+  const [miniHudExpanded, setMiniHudExpanded] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('moneydeck_subdeck_expanded_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [fleetCounts, setFleetCounts] = useState<{ total: number; online: number }>({
+    total: 0,
+    online: 0,
+  });
+
+  const toggleMiniHud = () => {
+    setMiniHudExpanded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('moneydeck_subdeck_expanded_v1', next ? '1' : '0');
+      } catch {
+        // ignore storage restrictions
+      }
+      return next;
+    });
+  };
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const isDark = useIsDarkTheme();
   const { mHost } = usePrivacy();
@@ -92,6 +125,25 @@ export function FeldmanSubdeckBanner({
   const resourceSnap: ResourceSnapshot | null = telemetry.latestResource;
   const radarOverview: NetworkRadarOverview | null = telemetry.networkRadar;
   const adbOverview: AdbOverview | null = telemetry.adbOverview;
+
+  useEffect(() => {
+    if (sectionId !== 'network-radar') return;
+    let cancelled = false;
+    void api
+      .getFleetServers(token)
+      .then((res) => {
+        if (!cancelled) {
+          setFleetCounts({
+            total: res.servers.length,
+            online: res.servers.filter((s) => s.online).length,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sectionId, token]);
 
   // Rolling real RX/TX history (for network-radar mini-scope) and CPU history (for workbench/sysops)
   const netRateHistoryRef = useRef<number[]>([]);
@@ -128,6 +180,9 @@ export function FeldmanSubdeckBanner({
         radarOverview,
         adbOverview,
         maskedHost: mHost(resourceSnap?.hostname ?? systemMetrics?.hostname) || '—',
+        reasoningPreset: defaultReasoningPreset,
+        managedServersTotal: fleetCounts.total,
+        managedServersOnline: fleetCounts.online,
       }),
     [
       sectionId,
@@ -147,6 +202,8 @@ export function FeldmanSubdeckBanner({
       radarOverview,
       adbOverview,
       mHost,
+      defaultReasoningPreset,
+      fleetCounts,
     ]
   );
 
@@ -218,8 +275,9 @@ export function FeldmanSubdeckBanner({
     workspacesCount: workspaces.length,
   };
 
-  // Dedicated per-page live mini-visualization renderer (11 distinct real-data visualizations)
+  // Dedicated per-page live mini-visualization renderer (runs only when expanded)
   useEffect(() => {
+    if (!miniHudExpanded) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -739,7 +797,7 @@ export function FeldmanSubdeckBanner({
 
     animId = window.requestAnimationFrame(renderFrame);
     return () => window.cancelAnimationFrame(animId);
-  }, []);
+  }, [miniHudExpanded]);
 
   const r = 28;
   const circ = 2 * Math.PI * r;
@@ -748,127 +806,180 @@ export function FeldmanSubdeckBanner({
   return (
     <section
       aria-label={`MoneyDeck live telemetry banner for ${sectionLabel}`}
-      className="mb-4 hud-reticle tui-pane bg-white dark:bg-[#0B0A09] border border-[#CBD5E1] dark:border-[#2C1F12] p-3"
+      className="mb-3 tui-pane bg-white dark:bg-[#0B0A09] border border-[#CBD5E1] dark:border-[#2C1F12] px-3 py-2"
     >
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
-        {/* LEFT: PAGE-SPECIFIC LIVE VISUALIZATION CANVAS + SECTOR CALLOUT */}
-        <div className="lg:col-span-4 flex items-center gap-3 border-b lg:border-b-0 lg:border-r border-[#CBD5E1] dark:border-[#2C1F12] pb-2.5 lg:pb-0 lg:pr-3">
-          <canvas
-            ref={canvasRef}
-            width={84}
-            height={72}
-            data-testid={`subdeck-canvas-${model.canvasMode}`}
-            className="w-[80px] h-[68px] shrink-0 bg-[#F4F7FB] dark:bg-[#050507] border border-[#CBD5E1] dark:border-[#2C1F12]"
-          />
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex items-center gap-1.5">
-              <span className="inline-block w-2 h-2 bg-[#0284C7] dark:bg-[#FF8A00]" />
-              <span className="text-[10px] font-bold uppercase tracking-widest text-[#0284C7] dark:text-[#FF8A00] truncate">
-                SECTOR [{sectionIndex}] // {sectionLabel.toUpperCase()}
-              </span>
-            </div>
-            <p className="text-[11px] text-[#475569] dark:text-[#9E8264] truncate">
-              {sectionBreadcrumb}
-            </p>
-            <div className="flex items-center gap-2 pt-0.5">
-              <button
-                type="button"
-                onClick={onOpen3dHud}
-                className="inline-flex items-center gap-1 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider border border-[#38BDF8] dark:border-[#FF8A00]/60 bg-[#E0F2FE] dark:bg-[#FF8A00]/10 text-[#0369A1] dark:text-[#FF8A00] hover:bg-[#BAE6FD] dark:hover:bg-[#FF8A00]/20 transition-colors"
-              >
-                <Crosshair className="w-3 h-3" aria-hidden="true" />
-                <span>[0] 3D DECK</span>
-              </button>
-              <span className="text-[9px] text-[#64748B] dark:text-[#9E8264] tabular-nums truncate">
-                WS: {activeWs?.name ?? 'Primary'}
-              </span>
-            </div>
-          </div>
+      {/* Compact 1-row tactical header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="inline-block w-2 h-2 bg-[#0284C7] dark:bg-[#FF8A00] shrink-0" />
+          <span className="text-[10px] font-bold uppercase tracking-widest text-[#0284C7] dark:text-[#FF8A00] whitespace-nowrap">
+            [{sectionIndex}] {(sectionLabel || sectionId || 'PANEL').toUpperCase()}
+          </span>
         </div>
 
-        {/* CENTER: PAGE-SPECIFIC CIRCULAR GAUGE + 4 LIVE METRIC BARS */}
-        <div className="lg:col-span-5 flex items-center gap-3.5 border-b lg:border-b-0 lg:border-r border-[#CBD5E1] dark:border-[#2C1F12] pb-2.5 lg:pb-0 lg:pr-3">
-          <div className="relative w-[72px] h-[72px] shrink-0 flex items-center justify-center">
-            <svg viewBox="0 0 72 72" className="w-full h-full -rotate-90">
-              <circle
-                cx="36"
-                cy="36"
-                r={r}
-                fill="none"
-                stroke={isDark ? '#261409' : '#E2E8F0'}
-                strokeWidth="6"
-              />
-              <circle
-                cx="36"
-                cy="36"
-                r={r}
-                fill="none"
-                stroke={isDark ? '#FF4D00' : '#0284C7'}
-                strokeWidth="6"
-                strokeDasharray={`${dash} ${circ}`}
-                strokeLinecap="butt"
-              />
-            </svg>
-            <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-              <span className="font-display text-xs font-bold text-[#0F172A] dark:text-[#F5E7D6] tabular-nums">
-                {model.gaugePct}%
-              </span>
-              <span className="text-[7px] uppercase tracking-wider text-[#0284C7] dark:text-[#FF8A00]">
-                {model.gaugeLabel}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex-1 grid grid-cols-2 gap-x-3 gap-y-1.5">
-            {model.bars.map((b) => (
-              <div key={b.label} className="space-y-0.5">
-                <div className="flex items-center justify-between text-[9px] tabular-nums">
-                  <span className="text-[#64748B] dark:text-[#9E8264] truncate">{b.label}</span>
-                  <span className="text-[#0F172A] dark:text-[#F5E7D6] font-bold ml-1">{b.value}</span>
-                </div>
-                <div className="h-1 bg-[#E2E8F0] dark:bg-[#1C1209] overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-[#0284C7] to-[#38BDF8] dark:from-[#FF4500] dark:to-[#FF9E00]"
-                    style={{ width: `${Math.max(0, Math.min(100, b.pct))}%` }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
+        {/* Concise inline telemetry summary */}
+        <div className="hidden xl:flex items-center gap-3 text-[10px] tabular-nums text-[#475569] dark:text-[#9E8264] border-x border-[#CBD5E1] dark:border-[#2C1F12] px-3">
+          <span>
+            {model.gaugeLabel}:{' '}
+            <strong className="text-[#0F172A] dark:text-[#F5E7D6]">{model.gaugePct}%</strong>
+          </span>
+          {model.bars.slice(0, 2).map((b) => (
+            <span key={b.label} className="truncate">
+              {b.label}:{' '}
+              <strong className="text-[#0F172A] dark:text-[#F5E7D6]">{b.value}</strong>
+            </span>
+          ))}
+          <span className="text-[#64748B] dark:text-[#8B98A5] truncate">
+            WS: {activeWs?.name ?? 'Primary'}
+          </span>
         </div>
 
-        {/* RIGHT: PAGE-SPECIFIC 32-CELL REAL DATA MATRIX */}
-        <div className="lg:col-span-3 space-y-1.5">
-          <div className="flex items-center justify-between text-[9px] uppercase tracking-wider tabular-nums gap-1">
-            <span className="text-[#0284C7] dark:text-[#FF8A00] font-bold truncate">
-              ◆ {model.matrixTitle}
-            </span>
-            <span className="text-[#64748B] dark:text-[#9E8264] shrink-0">
-              {model.matrixRightTag}
-            </span>
-          </div>
-          <div
-            className="grid gap-1"
-            style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}
+        {/* Primary sector actions */}
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpen3dHud}
+            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-bold uppercase tracking-wider border border-[#38BDF8] dark:border-[#FF8A00]/60 bg-[#E0F2FE] dark:bg-[#FF8A00]/10 text-[#0369A1] dark:text-[#FF8A00] hover:bg-[#BAE6FD] dark:hover:bg-[#FF8A00]/20 transition-colors"
           >
-            {model.cells.map((cell, idx) => (
-              <div
-                key={idx}
-                title={cell.tooltip}
-                className={`h-3 border border-[#CBD5E1] dark:border-[#2C1F12] ${getCellColorClass(
-                  cell.level
-                )}`}
-              />
-            ))}
-          </div>
-          <div className="flex items-center justify-between text-[9px] text-[#64748B] dark:text-[#9E8264] tabular-nums gap-2">
-            <span className="truncate">{model.footerLeft}</span>
-            <span className="text-[#0284C7] dark:text-[#FF8A00] font-semibold shrink-0">
-              {model.footerRight}
-            </span>
-          </div>
+            <Crosshair className="w-3 h-3" aria-hidden="true" />
+            <span>[0] 3D Deck</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAiAuditOpen(true)}
+            aria-label={`Open Advanced AI Audit for ${sectionLabel}`}
+            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-bold uppercase tracking-wider border border-[#16A34A] dark:border-[#3FB950]/70 bg-[#ECFDF5] dark:bg-[#0F2417] text-[#15803D] dark:text-[#3FB950] hover:bg-[#DCFCE7] dark:hover:bg-[#173624] transition-colors"
+          >
+            <Bot className="w-3 h-3" aria-hidden="true" />
+            <span>AI Audit ({(defaultReasoningPreset || 'balanced').toUpperCase()})</span>
+          </button>
+          <button
+            type="button"
+            onClick={toggleMiniHud}
+            aria-expanded={miniHudExpanded}
+            aria-label={miniHudExpanded ? 'Hide Mini-HUD telemetry strip' : 'Show Mini-HUD telemetry strip'}
+            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] uppercase tracking-wider border border-[#CBD5E1] dark:border-[#2C1F12] text-[#475569] dark:text-[#9E8264] hover:border-[#0284C7] dark:hover:border-[#FF8A00] hover:text-[#0F172A] dark:hover:text-[#F5E7D6] transition-colors"
+          >
+            {miniHudExpanded ? (
+              <ChevronUp className="w-3 h-3" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="w-3 h-3" aria-hidden="true" />
+            )}
+            <span>HUD</span>
+          </button>
         </div>
       </div>
+
+      {/* Optional expandable full Mini-HUD canvas, gauge & 32-cell matrix */}
+      {miniHudExpanded && (
+        <div className="mt-2.5 pt-2.5 border-t border-[#CBD5E1] dark:border-[#2C1F12] grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
+          <div className="lg:col-span-4 flex items-center gap-3 border-b lg:border-b-0 lg:border-r border-[#CBD5E1] dark:border-[#2C1F12] pb-2.5 lg:pb-0 lg:pr-3">
+            <canvas
+              ref={canvasRef}
+              width={84}
+              height={72}
+              data-testid={`subdeck-canvas-${model.canvasMode}`}
+              className="w-[80px] h-[68px] shrink-0 bg-[#F4F7FB] dark:bg-[#050507] border border-[#CBD5E1] dark:border-[#2C1F12]"
+            />
+            <div className="min-w-0 flex-1 space-y-1 text-[10px] text-[#475569] dark:text-[#9E8264]">
+              <p className="font-bold text-[#0F172A] dark:text-[#F5E7D6] truncate">
+                {model.matrixTitle}
+              </p>
+              <p className="truncate">{model.footerLeft}</p>
+              <p className="text-[#0284C7] dark:text-[#FF8A00] font-semibold truncate">
+                {model.footerRight}
+              </p>
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 flex items-center gap-3.5 border-b lg:border-b-0 lg:border-r border-[#CBD5E1] dark:border-[#2C1F12] pb-2.5 lg:pb-0 lg:pr-3">
+            <div className="relative w-[68px] h-[68px] shrink-0 flex items-center justify-center">
+              <svg viewBox="0 0 72 72" className="w-full h-full -rotate-90">
+                <circle
+                  cx="36"
+                  cy="36"
+                  r={r}
+                  fill="none"
+                  stroke={isDark ? '#261409' : '#E2E8F0'}
+                  strokeWidth="6"
+                />
+                <circle
+                  cx="36"
+                  cy="36"
+                  r={r}
+                  fill="none"
+                  stroke={isDark ? '#FF4D00' : '#0284C7'}
+                  strokeWidth="6"
+                  strokeDasharray={`${dash} ${circ}`}
+                  strokeLinecap="butt"
+                />
+              </svg>
+              <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+                <span className="font-display text-xs font-bold text-[#0F172A] dark:text-[#F5E7D6] tabular-nums">
+                  {model.gaugePct}%
+                </span>
+                <span className="text-[7px] uppercase tracking-wider text-[#0284C7] dark:text-[#FF8A00]">
+                  {model.gaugeLabel}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex-1 grid grid-cols-2 gap-x-3 gap-y-1.5">
+              {model.bars.map((b) => (
+                <div key={b.label} className="space-y-0.5">
+                  <div className="flex items-center justify-between text-[9px] tabular-nums">
+                    <span className="text-[#64748B] dark:text-[#9E8264] truncate">{b.label}</span>
+                    <span className="text-[#0F172A] dark:text-[#F5E7D6] font-bold ml-1">{b.value}</span>
+                  </div>
+                  <div className="h-1 bg-[#E2E8F0] dark:bg-[#1C1209] overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-[#0284C7] to-[#38BDF8] dark:from-[#FF4500] dark:to-[#FF9E00]"
+                      style={{ width: `${Math.max(0, Math.min(100, b.pct))}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="lg:col-span-3 space-y-1.5">
+            <div className="flex items-center justify-between text-[9px] uppercase tracking-wider tabular-nums gap-1">
+              <span className="text-[#0284C7] dark:text-[#FF8A00] font-bold truncate">
+                ◆ {model.matrixTitle}
+              </span>
+              <span className="text-[#64748B] dark:text-[#9E8264] shrink-0">
+                {model.matrixRightTag}
+              </span>
+            </div>
+            <div
+              className="grid gap-1"
+              style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}
+            >
+              {model.cells.map((cell, idx) => (
+                <div
+                  key={idx}
+                  title={cell.tooltip}
+                  className={`h-3 border border-[#CBD5E1] dark:border-[#2C1F12] ${getCellColorClass(
+                    cell.level
+                  )}`}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <PanelAiAuditDrawer
+        open={aiAuditOpen}
+        onClose={() => setAiAuditOpen(false)}
+        token={token}
+        sectionId={sectionId}
+        sectionLabel={sectionLabel}
+        connections={connections}
+        defaultReasoningPreset={defaultReasoningPreset}
+        onSendCommandToWorkbench={onSendCommandToWorkbench}
+        onAuditUpdated={onAuditUpdated}
+      />
     </section>
   );
 }

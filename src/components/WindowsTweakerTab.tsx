@@ -27,6 +27,55 @@ const CATEGORY_LABELS: Array<{ id: 'all' | WinTweakCategory; label: string }> = 
   { id: 'power-storage', label: 'Power & Storage' },
 ];
 
+const TWEAK_PRESETS: Array<{
+  id: string;
+  label: string;
+  summary: string;
+  tweakIds: string[];
+}> = [
+  {
+    id: 'privacy-clean',
+    label: 'Privacy Clean',
+    summary: 'Disable Telemetry, Advertising ID, Recall, Widgets, Start Ads & Error Reporting',
+    tweakIds: [
+      'priv-diagtrack-telemetry',
+      'priv-advertising-id',
+      'priv-activity-history',
+      'priv-windows-error-reporting',
+      'bloat-disable-copilot-recall',
+      'bloat-disable-widgets-bing',
+      'bloat-start-ads',
+      'priv-disable-edge-background',
+    ],
+  },
+  {
+    id: 'dev-workstation',
+    label: 'Dev Workstation',
+    summary: 'File Extensions, Classic Context Menu, Long Paths (>260), End Task on Taskbar & Storage Sense',
+    tweakIds: [
+      'ui-show-extensions-hidden',
+      'ui-classic-context-menu',
+      'ui-end-task-taskbar',
+      'power-ntfs-long-paths',
+      'ui-disable-sticky-keys',
+      'power-disable-fast-startup',
+    ],
+  },
+  {
+    id: 'low-latency-gaming',
+    label: 'Low-Latency Gaming',
+    summary: 'Disable Game DVR, Network Throttling, Core Parking, Hibernation & Prefer IPv4',
+    tweakIds: [
+      'power-disable-game-dvr',
+      'net-disable-throttling',
+      'net-prefer-ipv4-teredo',
+      'power-disable-core-parking',
+      'power-disable-mouse-accel',
+      'net-disable-delivery-opt',
+    ],
+  },
+];
+
 export function WindowsTweakerTab({ token, onRefreshAudit }: WindowsTweakerTabProps) {
   const toast = useToast();
   const [tweaks, setTweaks] = useState<WinTweakItem[]>([]);
@@ -35,6 +84,8 @@ export function WindowsTweakerTab({ token, onRefreshAudit }: WindowsTweakerTabPr
   const [search, setSearch] = useState('');
   const [createRestorePoint, setCreateRestorePoint] = useState(false);
   const [busyTweakId, setBusyTweakId] = useState<string | null>(null);
+  const [runningPresetId, setRunningPresetId] = useState<string | null>(null);
+  const [presetProgress, setPresetProgress] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [lastBackup, setLastBackup] = useState<{
     message: string;
@@ -81,6 +132,45 @@ export function WindowsTweakerTab({ token, onRefreshAudit }: WindowsTweakerTabPr
     }
   }
 
+  async function handleApplyPreset(preset: (typeof TWEAK_PRESETS)[number]) {
+    if (busyTweakId || runningPresetId) return;
+    const validIds = preset.tweakIds.filter((id) => tweaks.some((t) => t.id === id));
+    if (validIds.length === 0) return;
+
+    setRunningPresetId(preset.id);
+    let succeeded = 0;
+    let lastSnap: RegistryBackupSnapshot | null = null;
+    try {
+      for (let i = 0; i < validIds.length; i++) {
+        const id = validIds[i];
+        setPresetProgress(`${preset.label}: ${i + 1}/${validIds.length}...`);
+        try {
+          const res = await api.applyWinSuiteTweak(token, {
+            tweakId: id,
+            action: 'apply',
+            createRestorePoint: i === 0 ? createRestorePoint : false,
+          });
+          lastSnap = res.snapshot;
+          succeeded++;
+        } catch {
+          // continue remaining tweaks in bundle
+        }
+      }
+      if (lastSnap) {
+        setLastBackup({
+          message: `Preset "${preset.label}" completed (${succeeded}/${validIds.length} tweaks applied/staged).`,
+          snapshot: lastSnap,
+        });
+      }
+      toast.success(`Applied preset "${preset.label}" (${succeeded}/${validIds.length} tweaks).`);
+      onRefreshAudit();
+      await loadTweaks();
+    } finally {
+      setRunningPresetId(null);
+      setPresetProgress(null);
+    }
+  }
+
   function toggleExpand(id: string) {
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   }
@@ -113,12 +203,10 @@ export function WindowsTweakerTab({ token, onRefreshAudit }: WindowsTweakerTabPr
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-display text-sm font-bold text-[#0F172A] dark:text-[#E6EDF3]">
-              Curated Windows 10 / 11 Tweaker
+              Windows 10 / 11 Tweaker ({tweaks.length} Reversible Tweaks)
             </h2>
             <p className="text-xs text-[#475569] dark:text-[#8B98A5] mt-0.5">
-              Vetted reversible registry &amp; policy tweaks inspired by ChrisTitusTech/winutil,
-              Raphire/Win11Debloat, hellzerg/optimizer, and Builtbybel/Bloatynosy. Auto .reg backup
-              runs before every mutation.
+              Vetted registry &amp; policy tweaks with automatic .reg backup before every change.
             </p>
           </div>
 
@@ -130,7 +218,7 @@ export function WindowsTweakerTab({ token, onRefreshAudit }: WindowsTweakerTabPr
                 onChange={(e) => setCreateRestorePoint(e.target.checked)}
                 className="w-3.5 h-3.5 accent-[#0284C7] dark:accent-[#FF8A00]"
               />
-              <span>Create System Restore Point before changes</span>
+              <span>System Restore Point</span>
             </label>
 
             <button
@@ -144,6 +232,29 @@ export function WindowsTweakerTab({ token, onRefreshAudit }: WindowsTweakerTabPr
               <span>Probe State</span>
             </button>
           </div>
+        </div>
+
+        {/* One-Click Preset Bundles */}
+        <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E2E8F0] dark:border-[#263038]">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B] dark:text-[#8B98A5]">
+            1-Click Presets:
+          </span>
+          {TWEAK_PRESETS.map((preset) => {
+            const isRunning = runningPresetId === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={Boolean(busyTweakId || runningPresetId)}
+                onClick={() => handleApplyPreset(preset)}
+                title={preset.summary}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold border border-[#CBD5E1] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#0A0D0F] text-[#0F172A] dark:text-[#E6EDF3] hover:border-[#0284C7] dark:hover:border-[#FF8A00] disabled:opacity-50"
+              >
+                <Zap className="w-3 h-3 text-[#0284C7] dark:text-[#FF8A00]" aria-hidden="true" />
+                <span>{isRunning ? presetProgress || 'Applying...' : `${preset.label} (${preset.tweakIds.length})`}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">

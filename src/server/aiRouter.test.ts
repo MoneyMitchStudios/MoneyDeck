@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  parsePanelAiAuditReply,
   parseStructuredAiReply,
   sanitizeModelList,
   validateConnectionUrl,
@@ -43,3 +44,31 @@ test('parseStructuredAiReply parses raw JSON, fenced JSON, and plain text fallba
   assert.equal(plain.answer, 'Run Get-Process to inspect memory.');
   assert.equal(plain.proposedCommand, '');
 });
+
+test('parsePanelAiAuditReply parses structured audit findings, commands, and clamps score', () => {
+  const raw = JSON.stringify({
+    score: 142,
+    riskLevel: 'low',
+    executiveSummary: 'Multi-GPU and rollback posture healthy.',
+    findings: [
+      {
+        severity: 'medium',
+        title: 'GameBar DVR still enabled',
+        detail: 'AppCaptureEnabled=1 may add frame pacing overhead.',
+        recommendation: 'Apply FPS preset or disable GameDVR.',
+        command: 'Get-ItemProperty HKCU:\\Software\\Microsoft\\GameBar',
+      },
+    ],
+    recommendedCommands: [
+      { label: 'Inspect GPU Power', command: 'nvidia-smi -q -d POWER', riskHint: 'read-only' },
+    ],
+  });
+  const parsed = parsePanelAiAuditReply(raw);
+  assert.equal(parsed.score, 100);
+  assert.equal(parsed.riskLevel, 'low');
+  assert.equal(parsed.findings.length, 1);
+  assert.equal(parsed.findings[0].severity, 'medium');
+  assert.equal(parsed.recommendedCommands.length, 1);
+  assert.equal(parsed.recommendedCommands[0].riskHint, 'read-only');
+});
+

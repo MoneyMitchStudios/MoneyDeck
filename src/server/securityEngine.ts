@@ -344,6 +344,31 @@ export function scrubOutboundTextForDlp(text: string): DlpScrubResult {
       replacement: 'Bearer [REDACTED_BEARER_TOKEN]',
     },
     {
+      category: 'AWS Access Key',
+      regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+      replacement: '[REDACTED_AWS_KEY]',
+    },
+    {
+      category: 'JWT Token',
+      regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+      replacement: '[REDACTED_JWT_TOKEN]',
+    },
+    {
+      category: 'MoneyDeck Agent Token',
+      regex: /\bmdag_[a-f0-9]{20,}\b/gi,
+      replacement: '[REDACTED_AGENT_TOKEN]',
+    },
+    {
+      category: 'PowerShell SecureString Plaintext',
+      regex: /(ConvertTo-SecureString\s+)["']([^"']{4,})["'](\s+-AsPlainText)/gi,
+      replacement: '$1"[REDACTED_SECRET]"$3',
+    },
+    {
+      category: 'IBAN Bank Account',
+      regex: /\bPL\d{26}\b/g,
+      replacement: '[REDACTED_IBAN]',
+    },
+    {
       category: 'Credential Assignment',
       regex:
         /\b(password|passwd|pwd|secret|api_key|apikey|access_token|local_access_passcode)\s*([:=])\s*["']?([^\s"'&;]{6,})["']?/gi,
@@ -352,9 +377,12 @@ export function scrubOutboundTextForDlp(text: string): DlpScrubResult {
   ];
 
   for (const rule of patterns) {
-    working = working.replace(rule.regex, (match, ...args) => {
+    working = working.replace(rule.regex, (_match, ...args) => {
       redactionCount += 1;
       categories.add(rule.category);
+      if (rule.replacement === '$1"[REDACTED_SECRET]"$3') {
+        return `${args[0]}"[REDACTED_SECRET]"${args[2]}`;
+      }
       if (rule.replacement.includes('$1')) {
         return `${args[0]}${args[1]}[REDACTED_SECRET]`;
       }
@@ -745,23 +773,35 @@ export async function inspectHostSecurityPosture(
     )
   ).sort((a, b) => a - b);
 
-  let defenderEnabled = true;
-  let defenderRealtimeProtection = true;
-  let firewallDomainEnabled = true;
-  let firewallPrivateEnabled = true;
-  let firewallPublicEnabled = true;
+  let defenderEnabled = process.platform !== 'win32';
+  let defenderRealtimeProtection = process.platform !== 'win32';
+  let firewallDomainEnabled = process.platform !== 'win32';
+  let firewallPrivateEnabled = process.platform !== 'win32';
+  let firewallPublicEnabled = process.platform !== 'win32';
   let bitLockerWorkspaceStatus = 'Protected (AES-XTS 256)';
   let powerShellExecutionPolicy = 'RemoteSigned';
+  let windowsProbeFailed = false;
+
+  const parsePsBool = (val: unknown): boolean => {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'number') return val === 1;
+    if (typeof val === 'string') {
+      const s = val.trim().toLowerCase();
+      return s === 'true' || s === '1' || s === 'enabled' || s === 'on';
+    }
+    return false;
+  };
 
   if (process.platform === 'win32') {
     const driveMatch = /^([A-Za-z]):/.exec(workspaceRoot);
     const driveLetter = driveMatch ? driveMatch[1].toUpperCase() : 'C';
 
     const psQuery = [
+      '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
       '$ErrorActionPreference = "SilentlyContinue"',
       '$mp = Get-MpComputerStatus | Select-Object AntivirusEnabled, RealTimeProtectionEnabled',
-      '$fw = Get-NetFirewallProfile | Select-Object Name, Enabled',
-      `$bl = Get-BitLockerVolume -MountPoint "${driveLetter}:" | Select-Object VolumeStatus, ProtectionStatus`,
+      '$fw = @(Get-NetFirewallProfile | ForEach-Object { [PSCustomObject]@{ Name=[string]$_.Name; Enabled=([string]$_.Enabled -eq "True" -or $_.Enabled -eq 1) } })',
+      `$bl = Get-BitLockerVolume -MountPoint "${driveLetter}:" | Select-Object @{N='VolumeStatus';E={[string]$_.VolumeStatus}}, @{N='ProtectionStatus';E={[string]$_.ProtectionStatus}}`,
       '$ep = Get-ExecutionPolicy',
       '[PSCustomObject]@{ mp = $mp; fw = $fw; bl = $bl; ep = [string]$ep } | ConvertTo-Json -Compress -Depth 3',
     ].join('; ');
@@ -774,20 +814,22 @@ export async function inspectHostSecurityPosture(
       );
       const parsed = JSON.parse(stdout.trim());
       if (parsed?.mp) {
-        defenderEnabled = Boolean(parsed.mp.AntivirusEnabled);
-        defenderRealtimeProtection = Boolean(parsed.mp.RealTimeProtectionEnabled);
+        defenderEnabled = parsePsBool(parsed.mp.AntivirusEnabled);
+        defenderRealtimeProtection = parsePsBool(parsed.mp.RealTimeProtectionEnabled);
       }
       if (Array.isArray(parsed?.fw)) {
         for (const prof of parsed.fw) {
           const name = String(prof?.Name ?? '').toLowerCase();
-          const enabled = Boolean(prof?.Enabled);
+          const enabled = parsePsBool(prof?.Enabled);
           if (name.includes('domain')) firewallDomainEnabled = enabled;
           if (name.includes('private')) firewallPrivateEnabled = enabled;
           if (name.includes('public')) firewallPublicEnabled = enabled;
         }
       }
       if (parsed?.bl) {
-        bitLockerWorkspaceStatus = `${parsed.bl.VolumeStatus ?? 'Unknown'} (${parsed.bl.ProtectionStatus ?? 'N/A'})`;
+        const protRaw = String(parsed.bl.ProtectionStatus ?? 'N/A');
+        const protLabel = protRaw === '1' ? 'On' : protRaw === '0' ? 'Off' : protRaw;
+        bitLockerWorkspaceStatus = `${parsed.bl.VolumeStatus ?? 'Unknown'} (${protLabel})`;
       } else {
         bitLockerWorkspaceStatus = `Drive ${driveLetter}: (Standard Volume / BitLocker unqueried)`;
       }
@@ -795,7 +837,8 @@ export async function inspectHostSecurityPosture(
         powerShellExecutionPolicy = parsed.ep.trim();
       }
     } catch {
-      bitLockerWorkspaceStatus = 'Windows Host (Run elevated for BitLocker telemetry)';
+      windowsProbeFailed = true;
+      bitLockerWorkspaceStatus = 'Probe failed — run MoneyDeck elevated to verify Defender/Firewall/BitLocker';
     }
   } else {
     bitLockerWorkspaceStatus = 'Linux Container Preview (Windows BitLocker active on PC host)';
@@ -805,13 +848,20 @@ export async function inspectHostSecurityPosture(
   let score = 100;
   const recommendations: string[] = [];
 
-  if (!defenderEnabled || !defenderRealtimeProtection) {
-    score -= 25;
-    recommendations.push('Enable Windows Defender Real-Time Protection on your Windows PC.');
-  }
-  if (!firewallPublicEnabled || !firewallPrivateEnabled) {
-    score -= 20;
-    recommendations.push('Enable Windows Firewall on Private and Public network profiles.');
+  if (windowsProbeFailed) {
+    score -= 15;
+    recommendations.push(
+      'Unable to query Windows Defender/Firewall telemetry. Start MoneyDeck with Administrator privileges for verified posture.'
+    );
+  } else {
+    if (!defenderEnabled || !defenderRealtimeProtection) {
+      score -= 25;
+      recommendations.push('Enable Windows Defender Real-Time Protection on your Windows PC.');
+    }
+    if (!firewallPublicEnabled || !firewallPrivateEnabled) {
+      score -= 20;
+      recommendations.push('Enable Windows Firewall on Private and Public network profiles.');
+    }
   }
   if (!securityConfig.totpEnabled) {
     score -= 10;

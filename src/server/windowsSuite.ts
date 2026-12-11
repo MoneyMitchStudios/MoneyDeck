@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import type {
   DefenderAsrRuleStatus,
   DriversUpdatesScanResult,
@@ -11,12 +12,16 @@ import type {
   GamingProfileMode,
   GamingSettingItem,
   HardwareDriverItem,
+  HostGpuAdapter,
+  HostHardwareDevice,
   NvidiaTelemetrySnapshot,
   PcHardeningPosture,
   RdpActiveSession,
   RegistryAuditFinding,
   RegistryBackupSnapshot,
   SoftwarePackageUpdate,
+  SoftwareUpdateSource,
+  UpdateSourceStatus,
   WinSuiteEnvProbe,
   WinTweakItem,
 } from '../types/moneydeck.ts';
@@ -25,11 +30,31 @@ import { buildWindowsAugmentedEnv, resolveWindowsBinary } from './winBinResolver
 const execFileAsync = promisify(execFile);
 
 const SAFE_WINGET_ID_RE = /^[A-Za-z0-9._+-]{2,120}$/;
+const SAFE_CHOCO_ID_RE = /^[A-Za-z0-9._-]{1,100}$/;
+const SAFE_SCOOP_APP_RE = /^[A-Za-z0-9._-]{1,80}(?:\/[A-Za-z0-9._-]{1,80})?$/;
 const SAFE_GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
 
 export function isValidWingetPackageId(id: string): boolean {
   return SAFE_WINGET_ID_RE.test(id.trim());
+}
+
+export function isValidChocoPackageId(id: string): boolean {
+  return SAFE_CHOCO_ID_RE.test(id.trim());
+}
+
+export function isValidScoopAppName(name: string): boolean {
+  return SAFE_SCOOP_APP_RE.test(name.trim());
+}
+
+export function buildPackageInstallCommand(
+  id: string,
+  source: SoftwareUpdateSource
+): string {
+  const cleanId = id.trim();
+  if (source === 'choco') return `choco install ${cleanId} -y`;
+  if (source === 'scoop') return `scoop install ${cleanId}`;
+  return `winget install --id ${cleanId} -e --source winget`;
 }
 
 export function isValidRdpPort(port: number): boolean {
@@ -60,29 +85,206 @@ export function normalizeHiveList(hives: string[]): Array<'HKCU' | 'HKLM'> {
 // 1. Pure Parsers & Generators (Unit Tested)
 // ============================================================================
 
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function compareVersionSegments(a: string, b: string): number {
+  const pa = a
+    .replace(/^v/i, '')
+    .split(/[^0-9]+/)
+    .filter(Boolean)
+    .map(Number);
+  const pb = b
+    .replace(/^v/i, '')
+    .split(/[^0-9]+/)
+    .filter(Boolean)
+    .map(Number);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = pa[i] ?? 0;
+    const nb = pb[i] ?? 0;
+    if (na > nb) return 1;
+    if (na < nb) return -1;
+  }
+  return 0;
+}
+
+/**
+ * Converts Windows WMI NVIDIA DCH driver versions (e.g. "32.0.15.6636" -> "566.36")
+ * into public NVIDIA GeForce release numbers so version comparisons stay accurate.
+ */
+export function normalizeNvidiaDriverVersion(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return clean;
+  // Match standard WDDM 4-part version like 32.0.15.6636 or 31.0.15.5186
+  const m = clean.match(/^\d+\.\d+\.(\d+)\.(\d{4})$/);
+  if (m) {
+    const part3 = m[1];
+    const part4 = m[2];
+    const lastDigitOfPart3 = part3.slice(-1);
+    const fiveDigits = `${lastDigitOfPart3}${part4}`;
+    if (/^\d{5}$/.test(fiveDigits)) {
+      return `${fiveDigits.slice(0, 3)}.${fiveDigits.slice(3)}`;
+    }
+  }
+  return clean;
+}
+
+export function detectGpuVendor(name: string, pnpDeviceId = ''): HostGpuAdapter['vendor'] {
+  const lower = name.toLowerCase();
+  const upperPnp = pnpDeviceId.toUpperCase();
+  if (lower.includes('nvidia') || upperPnp.includes('VEN_10DE')) return 'nvidia';
+  if (lower.includes('amd') || lower.includes('radeon') || upperPnp.includes('VEN_1002')) return 'amd';
+  if (lower.includes('intel') || upperPnp.includes('VEN_8086')) return 'intel';
+  return 'unknown';
+}
+
+export function selectPreferredGpu(adapters: HostGpuAdapter[]): HostGpuAdapter | null {
+  if (!Array.isArray(adapters) || adapters.length === 0) return null;
+  const score = (g: HostGpuAdapter): number => {
+    const n = g.name.toLowerCase();
+    if (/microsoft basic|remote display|parsec|virtual|iddcx/i.test(n)) return -100;
+    if (g.vendor === 'nvidia') return 400;
+    if (g.vendor === 'amd') return 300;
+    if (g.vendor === 'intel') return 150;
+    return 50;
+  };
+  return [...adapters].sort((a, b) => score(b) - score(a))[0] ?? null;
+}
+
+export function encodePwshCommand(script: string): string {
+  const utf8Prefix =
+    '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n';
+  return Buffer.from(`${utf8Prefix}${script}`, 'utf16le').toString('base64');
+}
+
+export function extractRegistryKeyPath(registryTarget: string): string | null {
+  const clean = (registryTarget || '').trim();
+  if (!/^(?:HKLM|HKCU|HKCR|HKU)\\/i.test(clean)) return null;
+  const parts = clean.split('\\').filter(Boolean);
+  if (parts.length <= 2) return clean;
+  // If last segment looks like a value name (not a CLSID/InprocServer32 key), back up parent key
+  const last = parts[parts.length - 1];
+  if (/^\{[0-9a-f-]+\}$/i.test(last) || /^InprocServer32$/i.test(last) || /^SystemProfile$/i.test(last)) {
+    return parts.join('\\');
+  }
+  return parts.slice(0, -1).join('\\');
+}
+
+export function mergeDirectXGlobalSettings(
+  existing: string,
+  updates: Record<string, string>
+): string {
+  const map = new Map<string, string>();
+  for (const part of (existing || '').split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq > 0) {
+      map.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+    }
+  }
+  for (const [k, v] of Object.entries(updates)) {
+    map.set(k, v);
+  }
+  return `${Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join(';')};`;
+}
+
+export function resolveNvidiaQueryParams(
+  gpuName: string,
+  osBuild?: string
+): { psid: number; pfid: number; osID: number; isNotebook: boolean; seriesLabel: string } {
+  const n = (gpuName || '').toLowerCase();
+  const isNotebook = /\b(laptop|notebook|mobile|max-q)\b/i.test(n);
+  const buildNum = Number(osBuild || 0);
+  const osID = buildNum >= 22000 ? 135 : 57; // 135 = Windows 11 64-bit, 57 = Windows 10 64-bit
+
+  if (/rtx\s*50\d\d/.test(n)) {
+    return { psid: isNotebook ? 132 : 131, pfid: isNotebook ? 1072 : 1066, osID, isNotebook, seriesLabel: 'GeForce RTX 50 Series' };
+  }
+  if (/rtx\s*40\d\d/.test(n)) {
+    return { psid: isNotebook ? 128 : 127, pfid: isNotebook ? 1020 : 990, osID, isNotebook, seriesLabel: 'GeForce RTX 40 Series' };
+  }
+  if (/rtx\s*30\d\d/.test(n)) {
+    return { psid: isNotebook ? 121 : 120, pfid: isNotebook ? 945 : 933, osID, isNotebook, seriesLabel: 'GeForce RTX 30 Series' };
+  }
+  if (/rtx\s*20\d\d/.test(n)) {
+    return { psid: isNotebook ? 108 : 107, pfid: isNotebook ? 895 : 884, osID, isNotebook, seriesLabel: 'GeForce RTX 20 Series' };
+  }
+  if (/gtx\s*16\d\d/.test(n)) {
+    return { psid: isNotebook ? 113 : 112, pfid: isNotebook ? 905 : 898, osID, isNotebook, seriesLabel: 'GeForce GTX 16 Series' };
+  }
+  return { psid: isNotebook ? 128 : 127, pfid: isNotebook ? 1020 : 990, osID, isNotebook, seriesLabel: 'GeForce RTX DCH' };
+}
+
 export function parseWingetListOutput(raw: string): SoftwarePackageUpdate[] {
-  const lines = raw.split(/\r?\n/);
+  // Normalize carriage-return spinner fragments (winget prints -\r/\r|\r before header)
+  const lines = raw
+    .split(/\n/)
+    .map((line) => {
+      const crParts = line.split('\r');
+      return crParts[crParts.length - 1] ?? '';
+    });
+
   const sepIdx = lines.findIndex((l) => /^-{5,}/.test(l.trim()));
   if (sepIdx <= 0) return [];
   const header = lines[sepIdx - 1];
-  const idIdx = header.indexOf('Id');
-  const verIdx = header.indexOf('Version');
-  const availIdx = header.indexOf('Available');
-  const srcIdx = header.indexOf('Source');
+
+  // Locale-independent column detection (supports English, Polish, German, French, Spanish)
+  const colMatches = [...header.matchAll(/\S+(?:\s\S+)*/g)];
+  const findColIdx = (re: RegExp): number => {
+    const m = colMatches.find((cm) => re.test(cm[0]));
+    return m?.index ?? -1;
+  };
+  let idIdx = findColIdx(/^(?:Id|Identyfikator|Kennung|Identifiant)$/i);
+  let verIdx = findColIdx(/^(?:Version|Wersja|Versi\S*)$/i);
+  let availIdx = findColIdx(/^(?:Available|Dost\S*pne|Verf\S*gbar|Disponible)$/i);
+  let srcIdx = findColIdx(/^(?:Source|\S*r\S*d\S*o|Quelle|Origen)$/i);
+
+  // Fallback to positional header tokens if localized diacritics were garbled
+  if (colMatches.length >= 3) {
+    if (idIdx === -1) idIdx = colMatches[1]?.index ?? -1;
+    if (verIdx === -1) verIdx = colMatches[2]?.index ?? -1;
+    if (colMatches.length >= 5) {
+      if (availIdx === -1) availIdx = colMatches[3]?.index ?? -1;
+      if (srcIdx === -1) srcIdx = colMatches[4]?.index ?? -1;
+    } else if (colMatches.length === 4 && availIdx === -1) {
+      availIdx = colMatches[3]?.index ?? -1;
+    }
+  }
   if (idIdx === -1 || verIdx === -1) return [];
 
   const results: SoftwarePackageUpdate[] = [];
   for (const line of lines.slice(sepIdx + 1)) {
-    if (!line.trim() || line.trim().startsWith('The following')) continue;
+    const trimmed = line.trim();
+    if (
+      !trimmed ||
+      /^\d+\s+(?:upgrades?|u?aktualni|Pakete|mises)/i.test(trimmed) ||
+      /^(?:The following|Nast\S*puj|Die folgenden|Les packages)/i.test(trimmed)
+    ) {
+      continue;
+    }
     const name = line.slice(0, idIdx).trim();
-    const id = line.slice(idIdx, verIdx).trim();
+    const id = line.slice(idIdx, verIdx).trim().split(/\s+/)[0] ?? '';
     const versionEnd = availIdx > verIdx ? availIdx : srcIdx > verIdx ? srcIdx : line.length;
-    const installedVersion = line.slice(verIdx, versionEnd).trim();
+    const installedVersion = line.slice(verIdx, versionEnd).trim().split(/\s+/)[0] ?? '';
     let availableVersion: string | null = null;
     if (availIdx > -1) {
       const availEnd = srcIdx > availIdx ? srcIdx : line.length;
-      const cand = line.slice(availIdx, availEnd).trim();
-      if (cand && cand !== '<' && cand !== 'Unknown') availableVersion = cand;
+      const cand = line.slice(availIdx, availEnd).trim().split(/\s+/)[0] ?? '';
+      if (cand && cand !== '<' && !/^(?:Unknown|Nieznan|Unbekannt|Inconnu|winget|msstore)$/i.test(cand)) {
+        availableVersion = cand;
+      }
     }
     if (!id || !isValidWingetPackageId(id)) continue;
     results.push({
@@ -93,6 +295,7 @@ export function parseWingetListOutput(raw: string): SoftwarePackageUpdate[] {
       source: 'winget',
       publisher: id.split('.')[0] || 'Publisher',
       hasUpdate: Boolean(availableVersion && availableVersion !== installedVersion),
+      installCommand: buildPackageInstallCommand(id, 'winget'),
     });
   }
   return results;
@@ -104,6 +307,480 @@ export function parseWingetUpgradeOutput(raw: string): SoftwarePackageUpdate[] {
     ...item,
     hasUpdate: Boolean(item.availableVersion && item.availableVersion !== item.installedVersion),
   }));
+}
+
+export function parseChocolateyAtomFeed(xml: string): SoftwarePackageUpdate[] {
+  const results: SoftwarePackageUpdate[] = [];
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = entryRe.exec(xml)) !== null) {
+    const block = m[1];
+    const readTag = (tag: string): string => {
+      const escaped = tag.replace(':', '\\:');
+      const r = new RegExp(`<${escaped}(?:\\s+[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, 'i');
+      const match = block.match(r);
+      return match ? decodeXmlEntities(match[1]) : '';
+    };
+    const id = readTag('title') || readTag('d:Id');
+    if (!id || !isValidChocoPackageId(id)) continue;
+    const version = readTag('d:Version') || null;
+    const displayName = readTag('d:Title') || id;
+    const authorMatch = block.match(/<author>\s*<name>([\s\S]*?)<\/name>\s*<\/author>/i);
+    const publisher = authorMatch ? decodeXmlEntities(authorMatch[1]) : 'Chocolatey Community';
+    const homepageUrl = readTag('d:ProjectUrl') || `https://community.chocolatey.org/packages/${id}`;
+    const releaseNotesUrl = readTag('d:ReleaseNotes') || undefined;
+    const summary = readTag('summary') || undefined;
+
+    results.push({
+      id,
+      name: displayName,
+      installedVersion: 'Catalog',
+      availableVersion: version,
+      source: 'choco',
+      publisher,
+      hasUpdate: false,
+      installCommand: buildPackageInstallCommand(id, 'choco'),
+      description: summary,
+      homepageUrl: /^https?:\/\//i.test(homepageUrl)
+        ? homepageUrl
+        : `https://community.chocolatey.org/packages/${id}`,
+      releaseNotesUrl:
+        releaseNotesUrl && /^https?:\/\//i.test(releaseNotesUrl) ? releaseNotesUrl : undefined,
+    });
+  }
+
+  // Deduplicate historical package versions, keeping the highest version per ID
+  const deduped = new Map<string, SoftwarePackageUpdate>();
+  for (const pkg of results) {
+    const key = pkg.id.toLowerCase();
+    const prev = deduped.get(key);
+    if (
+      !prev ||
+      compareVersionSegments(pkg.availableVersion || '0', prev.availableVersion || '0') > 0
+    ) {
+      deduped.set(key, pkg);
+    }
+  }
+  return Array.from(deduped.values());
+}
+
+export function parseChocoOutdatedOutput(raw: string): SoftwarePackageUpdate[] {
+  const out: SoftwarePackageUpdate[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.includes('|')) continue;
+    const [id, installedVersion, availableVersion, pinned] = trimmed.split('|').map((s) => s.trim());
+    if (!id || !isValidChocoPackageId(id)) continue;
+    if (pinned?.toLowerCase() === 'true') continue;
+    out.push({
+      id,
+      name: id,
+      installedVersion: installedVersion || 'Unknown',
+      availableVersion: availableVersion || null,
+      source: 'choco',
+      publisher: 'Chocolatey Local',
+      hasUpdate: Boolean(availableVersion && availableVersion !== installedVersion),
+      installCommand: `choco upgrade ${id} -y`,
+      homepageUrl: `https://community.chocolatey.org/packages/${id}`,
+    });
+  }
+  return out;
+}
+
+export function parseScoopStatusOutput(raw: string): SoftwarePackageUpdate[] {
+  const lines = raw.split(/\r?\n/);
+  const sepIdx = lines.findIndex((l) => /^-{3,}/.test(l.trim()));
+  if (sepIdx <= 0) return [];
+  const header = lines[sepIdx - 1];
+  const instIdx = header.indexOf('Installed Version');
+  const latestIdx = header.indexOf('Latest Version');
+  const missIdx = header.indexOf('Missing Dependencies');
+  if (instIdx === -1 || latestIdx === -1) return [];
+
+  const out: SoftwarePackageUpdate[] = [];
+  for (const line of lines.slice(sepIdx + 1)) {
+    if (!line.trim()) continue;
+    const id = line.slice(0, instIdx).trim();
+    const installedVersion = line.slice(instIdx, latestIdx).trim();
+    const latestEnd = missIdx > latestIdx ? missIdx : line.length;
+    const availableVersion = line.slice(latestIdx, latestEnd).trim() || null;
+    if (!id || !isValidScoopAppName(id)) continue;
+    out.push({
+      id,
+      name: id,
+      installedVersion: installedVersion || 'Unknown',
+      availableVersion,
+      source: 'scoop',
+      publisher: 'Scoop Local Bucket',
+      hasUpdate: Boolean(availableVersion && availableVersion !== installedVersion),
+      installCommand: `scoop update ${id}`,
+    });
+  }
+  return out;
+}
+
+export function parseMicrosoftUpdateCatalogHtml(html: string): HardwareDriverItem[] {
+  const results: HardwareDriverItem[] = [];
+  const rowRe = /<tr id="([0-9a-f-]{36})_R\d+"[^>]*>([\s\S]*?)<\/tr>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rowRe.exec(html)) !== null && results.length < 15) {
+    const updateGuid = m[1];
+    const rowHtml = m[2];
+    const cells = [...rowHtml.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((c) =>
+      decodeXmlEntities(c[1].replace(/<[^>]+>/g, ' '))
+    );
+    if (cells.length < 6) continue;
+    const title = cells[1] || 'Windows Catalog Driver Update';
+    const targetOs = cells[2] || 'Windows 10/11';
+    const classification = cells[3] || 'Drivers';
+    const dateStr = cells[4] || '—';
+    const col5Version = cells[5] || '';
+    const titleVerMatch = title.match(/\((\d+\.\d+(?:\.\d+){1,3})\)/);
+    const version =
+      /^\d+\.\d+/.test(col5Version) ? col5Version : titleVerMatch?.[1] || 'Catalog';
+    const sizeMatch = (cells[6] || '').match(/(\d+(?:\.\d+)?\s*(?:KB|MB|GB))/i);
+    const manufacturer =
+      title.match(/^(NVIDIA|AMD|Advanced Micro Devices|Intel|Realtek|Qualcomm|MediaTek|Broadcom|Logitech|Dell|Lenovo|HP|ASUS|Microsoft)/i)?.[1] ||
+      classification;
+
+    results.push({
+      id: `mscat-${updateGuid.slice(0, 8)}`,
+      deviceName: title,
+      deviceClass: classification,
+      manufacturer,
+      driverVersion: 'MS Catalog',
+      driverDate: dateStr,
+      infName: `${updateGuid.slice(0, 8)}…`,
+      status: 'update-available',
+      latestVersion: version,
+      updateTitle: `${classification} · ${targetOs}`,
+      source: 'ms-catalog',
+      downloadUrl: `https://www.catalog.update.microsoft.com/ScopedViewInline.aspx?updateid=${updateGuid}`,
+      fileSize: sizeMatch?.[1],
+      targetOs,
+    });
+  }
+  return results;
+}
+
+export interface ParsedHardwareId {
+  raw: string;
+  bus: 'PCI' | 'USB' | 'HDAUDIO' | 'OTHER';
+  vendorId: string;
+  deviceId: string;
+  subsysId?: string;
+  token: string;
+  normalizedHwid: string;
+}
+
+export function parseHardwareId(raw: string): ParsedHardwareId | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+
+  const pciMatch = upper.match(
+    /(?:^|\\|&)VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})(?:&SUBSYS_([0-9A-F]{8}))?/
+  );
+  if (pciMatch) {
+    const bus: ParsedHardwareId['bus'] = upper.includes('HDAUDIO') ? 'HDAUDIO' : 'PCI';
+    const vendorId = pciMatch[1].toLowerCase();
+    const deviceId = pciMatch[2].toLowerCase();
+    const token = `VEN_${pciMatch[1]}&DEV_${pciMatch[2]}`;
+    const normalizedHwid =
+      bus === 'HDAUDIO' ? `HDAUDIO\\FUNC_01&${token}` : `PCI\\${token}`;
+    return {
+      raw: trimmed,
+      bus,
+      vendorId,
+      deviceId,
+      subsysId: pciMatch[3]?.toLowerCase(),
+      token,
+      normalizedHwid,
+    };
+  }
+
+  const usbMatch = upper.match(/(?:^|\\|&)VID_([0-9A-F]{4})&PID_([0-9A-F]{4})/);
+  if (usbMatch) {
+    const vendorId = usbMatch[1].toLowerCase();
+    const deviceId = usbMatch[2].toLowerCase();
+    const token = `VID_${usbMatch[1]}&PID_${usbMatch[2]}`;
+    return {
+      raw: trimmed,
+      bus: 'USB',
+      vendorId,
+      deviceId,
+      token,
+      normalizedHwid: `USB\\${token}`,
+    };
+  }
+
+  return null;
+}
+
+export interface HardwareIdIndex {
+  pciVendors: Map<string, string>;
+  pciDevices: Map<string, string>;
+  usbVendors: Map<string, string>;
+  usbDevices: Map<string, string>;
+}
+
+export function parseIdsDatabaseText(text: string): {
+  vendors: Map<string, string>;
+  devices: Map<string, string>;
+} {
+  const vendors = new Map<string, string>();
+  const devices = new Map<string, string>();
+  let currentVendor = '';
+
+  for (const line of text.split(/\r?\n/)) {
+    if (!line || line.startsWith('#')) continue;
+    // Stop before PCI classes / USB HID descriptors block
+    if (line.startsWith('C ')) break;
+    const vMatch = line.match(/^([0-9a-fA-F]{4})\s{2}(.+)$/);
+    if (vMatch) {
+      currentVendor = vMatch[1].toLowerCase();
+      vendors.set(currentVendor, vMatch[2].trim());
+      continue;
+    }
+    if (currentVendor) {
+      const dMatch = line.match(/^\t([0-9a-fA-F]{4})\s{2}(.+)$/);
+      if (dMatch) {
+        devices.set(`${currentVendor}:${dMatch[1].toLowerCase()}`, dMatch[2].trim());
+      }
+    }
+  }
+
+  return { vendors, devices };
+}
+
+export function lookupHardwareIdInIndex(
+  index: HardwareIdIndex,
+  parsed: Pick<ParsedHardwareId, 'bus' | 'vendorId' | 'deviceId'>
+): { vendorName?: string; deviceName?: string } {
+  const vid = parsed.vendorId.toLowerCase();
+  const did = parsed.deviceId.toLowerCase();
+  if (parsed.bus === 'USB') {
+    return {
+      vendorName: index.usbVendors.get(vid),
+      deviceName: index.usbDevices.get(`${vid}:${did}`),
+    };
+  }
+  return {
+    vendorName: index.pciVendors.get(vid),
+    deviceName: index.pciDevices.get(`${vid}:${did}`),
+  };
+}
+
+/**
+ * Extracts a UTF-8 text entry from a standard PKZIP buffer using Central Directory offsets
+ * (handles both STORED=0 and DEFLATE=8 entries, including data-descriptor ZIPs like Intel DSA).
+ */
+export function extractZipEntryText(zipBuf: Buffer, targetFileName: string): string | null {
+  if (zipBuf.length < 22) return null;
+  // Locate End of Central Directory (0x06054b50) scanning backwards
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, zipBuf.length - 65_557);
+  for (let i = zipBuf.length - 22; i >= minOffset; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return null;
+
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  let pos = cdOffset;
+
+  for (let idx = 0; idx < totalEntries && pos + 46 <= zipBuf.length; idx++) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compSize = zipBuf.readUInt32LE(pos + 20);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const name = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+
+    if (name === targetFileName) {
+      if (localHeaderOffset + 30 > zipBuf.length || zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+        return null;
+      }
+      const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+      const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+      const compressedSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+      const outBuf = method === 8 ? zlib.inflateRawSync(compressedSlice) : compressedSlice;
+      return outBuf.toString('utf8');
+    }
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+
+  return null;
+}
+
+export interface IntelDsaPackageEntry {
+  Id?: number;
+  Version?: string;
+  DisplayReleaseDate?: string;
+  Name?: string;
+  Details?: string;
+  Url?: string;
+  Files?: Array<{
+    Url?: string;
+    Hash?: string;
+    Size?: number;
+    OperatingSystems?: string[];
+  }>;
+  Components?: Array<{
+    Category?: string;
+    DetectionValues?: string[];
+    DchDriver?: boolean;
+  }>;
+}
+
+function formatBytesHuman(bytes?: number): string | undefined {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return undefined;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb.toFixed(1)} MB`;
+}
+
+export function matchIntelDsaPackages(
+  packages: IntelDsaPackageEntry[],
+  options: {
+    query: string;
+    hostHardwareIds: string[];
+    parsedQueryHwid: ParsedHardwareId | null;
+    hostDevices?: HostHardwareDevice[];
+  }
+): HardwareDriverItem[] {
+  const cleanQuery = options.query.trim().toLowerCase();
+  const hostTokens = new Set(
+    options.hostHardwareIds
+      .map((h) => parseHardwareId(h)?.token)
+      .filter((t): t is string => Boolean(t))
+  );
+  if (options.parsedQueryHwid?.token) {
+    hostTokens.add(options.parsedQueryHwid.token);
+  }
+
+  const deviceByToken = new Map<string, HostHardwareDevice>();
+  for (const dev of options.hostDevices ?? []) {
+    for (const h of [dev.hardwareId, ...(dev.hardwareIds || [])]) {
+      const p = parseHardwareId(h);
+      if (p?.token && !deviceByToken.has(p.token)) {
+        deviceByToken.set(p.token, dev);
+      }
+    }
+  }
+
+  const scored: Array<{
+    score: number;
+    matchedToken?: string;
+    matchedDev?: HostHardwareDevice;
+    pkg: IntelDsaPackageEntry;
+  }> = [];
+
+  for (const pkg of packages) {
+    if (!pkg.Name || !pkg.Version) continue;
+    const files = Array.isArray(pkg.Files) ? pkg.Files : [];
+    const primaryFile = files[0];
+    if (!primaryFile?.Url) continue;
+
+    // Prefer Windows 10/11 entries when OS list is declared
+    if (
+      Array.isArray(primaryFile.OperatingSystems) &&
+      primaryFile.OperatingSystems.length > 0 &&
+      !primaryFile.OperatingSystems.some((osTag) => /windows-1[01]/i.test(osTag))
+    ) {
+      continue;
+    }
+
+    let score = 0;
+    let matchedToken: string | undefined;
+    let matchedDev: HostHardwareDevice | undefined;
+
+    const allDetectionValues = (pkg.Components ?? []).flatMap((c) => c.DetectionValues ?? []);
+    for (const token of hostTokens) {
+      if (allDetectionValues.some((dv) => dv.toUpperCase().includes(token))) {
+        score += options.parsedQueryHwid?.token === token ? 100 : 80;
+        matchedToken = `PCI\\${token}`;
+        matchedDev = deviceByToken.get(token);
+        break;
+      }
+    }
+
+    const haystack = `${pkg.Name} ${pkg.Details || ''} ${(pkg.Components ?? [])
+      .map((c) => c.Category || '')
+      .join(' ')}`.toLowerCase();
+
+    // Only apply text search when user explicitly searched by keyword AND we either have host Intel devices or user specifically asked about Intel
+    if (cleanQuery && !options.parsedQueryHwid && score === 0) {
+      const words = cleanQuery.split(/\s+/).filter((w) => w.length >= 2);
+      if (words.length > 0 && words.every((w) => haystack.includes(w))) {
+        score += 35;
+      }
+    }
+
+    if (score > 0) {
+      scored.push({ score, matchedToken, matchedDev, pkg });
+    }
+  }
+
+  // Sort by score descending, then newest DisplayReleaseDate descending
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return String(b.pkg.DisplayReleaseDate || '').localeCompare(String(a.pkg.DisplayReleaseDate || ''));
+  });
+
+  // Deduplicate by package Group/Name keeping highest version/latest
+  const seenNames = new Set<string>();
+  const out: HardwareDriverItem[] = [];
+
+  for (const item of scored) {
+    const pkg = item.pkg;
+    const normName = (pkg.Name || '').trim().toLowerCase();
+    if (seenNames.has(normName)) continue;
+    seenNames.add(normName);
+
+    const file = pkg.Files?.[0];
+    const category = pkg.Components?.[0]?.Category || 'Intel Driver';
+    const relDate = String(pkg.DisplayReleaseDate || '').slice(0, 10) || 'Latest';
+    const installedVer = item.matchedDev?.driverVersion;
+    const isOutdated =
+      installedVer && installedVer !== 'Unknown' && pkg.Version
+        ? compareVersionSegments(pkg.Version, installedVer) > 0
+        : Boolean(item.matchedDev || options.parsedQueryHwid || cleanQuery);
+
+    const friendlyMatchedName =
+      item.matchedDev?.resolvedDevice || item.matchedDev?.deviceName || undefined;
+
+    out.push({
+      id: `intel-dsa-${pkg.Id ?? out.length}`,
+      deviceName: pkg.Name || 'Intel Driver Package',
+      deviceClass: category,
+      manufacturer: 'Intel Corporation',
+      driverVersion: installedVer || 'Not installed locally',
+      driverDate: relDate,
+      infName: pkg.Components?.[0]?.DchDriver ? 'Intel DCH Package' : 'Intel DSA Package',
+      status: isOutdated ? 'update-available' : 'up-to-date',
+      latestVersion: pkg.Version,
+      updateTitle: friendlyMatchedName
+        ? `Official Intel Update for ${friendlyMatchedName}`
+        : pkg.Details?.slice(0, 90) || 'Official Intel Driver Package',
+      source: 'intel-dsa',
+      matchedDeviceName: friendlyMatchedName,
+      downloadUrl: file?.Url,
+      releaseNotesUrl: pkg.Url,
+      fileSize: formatBytesHuman(file?.Size),
+      sha1Hash: file?.Hash,
+      targetOs: 'Windows 10/11 x64',
+    });
+    if (out.length >= 10) break;
+  }
+
+  return out;
 }
 
 export function parseQwinstaOutput(raw: string): RdpActiveSession[] {
@@ -205,26 +882,69 @@ export function buildRegExportScript(params: {
   backupDirWin: string;
   snapshotId: string;
   hives: Array<'HKCU' | 'HKLM'>;
+  registryKeys?: string[];
   createRestorePoint: boolean;
   label: string;
 }): string {
   const safeLabel = sanitizeBackupLabel(params.label).replace(/'/g, "''");
   const lines = [
-    '$ErrorActionPreference = "Stop"',
+    '$ErrorActionPreference = "SilentlyContinue"',
     `$backupDir = '${params.backupDirWin.replace(/'/g, "''")}'`,
     'if (-not (Test-Path $backupDir)) { New-Item -ItemType Directory -Path $backupDir -Force | Out-Null }',
   ];
-  for (const hive of params.hives) {
-    const outFile = `${params.backupDirWin}\\${params.snapshotId}-${hive}.reg`.replace(/'/g, "''");
-    lines.push(`reg.exe export ${hive} "${outFile}" /y | Out-Null`);
+
+  if (params.registryKeys && params.registryKeys.length > 0) {
+    params.registryKeys.forEach((keyPath, idx) => {
+      const cleanKey = keyPath.replace(/"/g, '').trim();
+      const outFile = `${params.backupDirWin}\\${params.snapshotId}-key${idx + 1}.reg`.replace(/'/g, "''");
+      lines.push(`reg.exe export "${cleanKey}" "${outFile}" /y 2>$null | Out-Null`);
+    });
+  } else {
+    for (const hive of params.hives) {
+      // Export safe user/software subtrees rather than full HKLM (which contains locked SAM/SECURITY hives)
+      const exportTarget = hive === 'HKLM' ? 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' : 'HKCU';
+      const outFile = `${params.backupDirWin}\\${params.snapshotId}-${hive}.reg`.replace(/'/g, "''");
+      lines.push(`reg.exe export "${exportTarget}" "${outFile}" /y 2>$null | Out-Null`);
+    }
   }
+
   if (params.createRestorePoint) {
     lines.push(
-      `Checkpoint-Computer -Description "${safeLabel}" -RestorePointType "MODIFY_SETTINGS" -ErrorAction SilentlyContinue`
+      'try {',
+      '  Enable-ComputerRestore -Drive "$($env:SystemDrive)\\" -ErrorAction SilentlyContinue',
+      '  New-Item -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore" -Force -ErrorAction SilentlyContinue | Out-Null',
+      '  Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore" -Name "SystemRestorePointCreationFrequency" -Value 0 -Type DWord -ErrorAction SilentlyContinue',
+      `  Checkpoint-Computer -Description "${safeLabel}" -RestorePointType "MODIFY_SETTINGS" -ErrorAction SilentlyContinue`,
+      '} catch {}'
     );
   }
   lines.push(`Write-Output "Snapshot ${params.snapshotId} captured."`);
   return lines.join('\n');
+}
+
+export function buildRegRollbackScript(params: {
+  backupDirWin: string;
+  snapshotId: string;
+  label: string;
+}): string {
+  const safeDir = params.backupDirWin.replace(/'/g, "''");
+  const safeId = params.snapshotId.replace(/[^A-Za-z0-9_-]/g, '');
+  const safeLabel = sanitizeBackupLabel(params.label).replace(/'/g, "''");
+  return [
+    `# MoneyDeck Registry Rollback Script — ${safeLabel}`,
+    '$ErrorActionPreference = "Continue"',
+    '$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
+    `$backupDir = '${safeDir}'`,
+    `$regFiles = Get-ChildItem -Path $backupDir -Filter '${safeId}-*.reg' -ErrorAction SilentlyContinue`,
+    '$imported = 0; $failed = 0',
+    'foreach ($f in $regFiles) {',
+    '  $out = & reg.exe import "$($f.FullName)" 2>&1',
+    '  if ($LASTEXITCODE -eq 0) { $imported++ } else { $failed++; Write-Warning "Failed importing $($f.Name): $out" }',
+    '}',
+    'if ($failed -gt 0 -and -not $isAdmin) { Write-Warning "Some HKLM keys require Administrator elevation to restore." }',
+    `Write-Output "Restored $imported registry backup file(s) ($failed failed) for ${safeId}."`,
+    'if ($failed -gt 0 -and $imported -eq 0) { exit 1 }',
+  ].join('\n');
 }
 
 export function buildRdpHardeningScript(options: {
@@ -292,9 +1012,9 @@ export function getCuratedWindowsTweaksCatalog(): WinTweakItem[] {
       originalValue: '1 (Basic/Full Telemetry)',
       desiredValue: '0 (Security/Minimal)',
       applyScript:
-        'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection" -Name "AllowTelemetry" -Value 0 -Type DWord -Force; Stop-Service DiagTrack -ErrorAction SilentlyContinue; Set-Service DiagTrack -StartupType Disabled -ErrorAction SilentlyContinue',
+        'New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection" -Force | Out-Null; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection" -Name "AllowTelemetry" -Value 0 -Type DWord -Force; Stop-Service DiagTrack -ErrorAction SilentlyContinue; Set-Service DiagTrack -StartupType Disabled -ErrorAction SilentlyContinue',
       undoScript:
-        'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection" -Name "AllowTelemetry" -Value 1 -Type DWord -Force; Set-Service DiagTrack -StartupType Automatic -ErrorAction SilentlyContinue',
+        'New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection" -Force | Out-Null; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection" -Name "AllowTelemetry" -Value 1 -Type DWord -Force; Set-Service DiagTrack -StartupType Automatic -ErrorAction SilentlyContinue',
       applied: 'unknown',
     },
     {
@@ -444,8 +1164,10 @@ export function getCuratedWindowsTweaksCatalog(): WinTweakItem[] {
       registryTarget: 'netsh interface teredo set state disabled',
       originalValue: 'default / enterpriseclient',
       desiredValue: 'disabled',
-      applyScript: 'netsh interface teredo set state disabled',
-      undoScript: 'netsh interface teredo set state type=default',
+      applyScript:
+        'if (Get-Command Set-NetTeredoConfiguration -ErrorAction SilentlyContinue) { Set-NetTeredoConfiguration -Type Disabled } else { netsh interface teredo set state disabled }',
+      undoScript:
+        'if (Get-Command Set-NetTeredoConfiguration -ErrorAction SilentlyContinue) { Set-NetTeredoConfiguration -Type Default } else { netsh interface teredo set state type=default }',
       applied: 'unknown',
     },
     {
@@ -476,6 +1198,244 @@ export function getCuratedWindowsTweaksCatalog(): WinTweakItem[] {
       desiredValue: 'Hibernation Off',
       applyScript: 'powercfg -h off',
       undoScript: 'powercfg -h on',
+      applied: 'unknown',
+    },
+    {
+      id: 'ui-disable-widgets',
+      category: 'bloatware',
+      title: 'Disable Windows 11 Widgets & News Feed Overlay',
+      description: 'Turns off the taskbar Widgets board and WebView2 background news polling via official Dsh policy.',
+      sourceInspiration: 'Raphire/Win11Debloat',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Dsh\\AllowNewsAndInterests',
+      originalValue: '1 (Enabled)',
+      desiredValue: '0 (Disabled)',
+      applyScript:
+        'New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Dsh" -Force | Out-Null; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Dsh" -Name "AllowNewsAndInterests" -Value 0 -Type DWord',
+      undoScript:
+        'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Dsh" -Name "AllowNewsAndInterests" -Value 1 -Type DWord -ErrorAction SilentlyContinue',
+      applied: 'unknown',
+    },
+    {
+      id: 'ui-disable-mouse-accel',
+      category: 'ui-explorer',
+      title: 'Disable Enhance Pointer Precision (Raw 1:1 Mouse Input)',
+      description: 'Sets MouseSpeed=0 and clears acceleration thresholds for consistent 1:1 cursor tracking in FPS & CAD apps.',
+      sourceInspiration: 'ChrisTitusTech/winutil',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKCU\\Control Panel\\Mouse\\MouseSpeed',
+      originalValue: '1 (Acceleration On)',
+      desiredValue: '0 (Raw 1:1 Linear)',
+      applyScript:
+        'Set-ItemProperty -Path "HKCU:\\Control Panel\\Mouse" -Name "MouseSpeed" -Value "0" -Type String; Set-ItemProperty -Path "HKCU:\\Control Panel\\Mouse" -Name "MouseThreshold1" -Value "0" -Type String; Set-ItemProperty -Path "HKCU:\\Control Panel\\Mouse" -Name "MouseThreshold2" -Value "0" -Type String',
+      undoScript:
+        'Set-ItemProperty -Path "HKCU:\\Control Panel\\Mouse" -Name "MouseSpeed" -Value "1" -Type String; Set-ItemProperty -Path "HKCU:\\Control Panel\\Mouse" -Name "MouseThreshold1" -Value "6" -Type String; Set-ItemProperty -Path "HKCU:\\Control Panel\\Mouse" -Name "MouseThreshold2" -Value "10" -Type String',
+      applied: 'unknown',
+    },
+    {
+      id: 'dev-enable-long-paths',
+      category: 'power-storage',
+      title: 'Enable Win32 Long File Paths (>260 Characters)',
+      description: 'Removes the legacy MAX_PATH 260-char limit so deep node_modules, Rust, and Android Gradle builds never fail.',
+      sourceInspiration: 'Microsoft Developer Docs',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\LongPathsEnabled',
+      originalValue: '0 (260-char limit)',
+      desiredValue: '1 (Long Paths Enabled)',
+      applyScript:
+        'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem" -Name "LongPathsEnabled" -Value 1 -Type DWord',
+      undoScript:
+        'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem" -Name "LongPathsEnabled" -Value 0 -Type DWord',
+      applied: 'unknown',
+    },
+    {
+      id: 'pwr-disable-fast-startup',
+      category: 'power-storage',
+      title: 'Disable Windows Fast Startup (Clean Kernel Shutdowns)',
+      description: 'Sets HiberbootEnabled=0 so Shutdown performs a true clean kernel & driver reload (fixes stale GPU/Wi-Fi drivers).',
+      sourceInspiration: 'ChrisTitusTech/winutil',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\\HiberbootEnabled',
+      originalValue: '1 (Hybrid Hibernation)',
+      desiredValue: '0 (True Clean Shutdown)',
+      applyScript:
+        'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power" -Name "HiberbootEnabled" -Value 0 -Type DWord',
+      undoScript:
+        'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power" -Name "HiberbootEnabled" -Value 1 -Type DWord',
+      applied: 'unknown',
+    },
+    {
+      id: 'pwr-disable-usb-suspend',
+      category: 'power-storage',
+      title: 'Disable USB Selective Suspend (Stable DACs, ADB & Peripherals)',
+      description: 'Prevents Windows from powering down USB hubs on AC power, stopping random ADB/mouse/audio dropouts.',
+      sourceInspiration: 'hellzerg/optimizer',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'powercfg /SETACVALUEINDEX SCHEME_CURRENT USB_SUSPEND 0',
+      originalValue: '1 (Enabled)',
+      desiredValue: '0 (Disabled on AC)',
+      applyScript:
+        'powercfg /SETACVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0; powercfg /SETACTIVE SCHEME_CURRENT',
+      undoScript:
+        'powercfg /SETACVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 1; powercfg /SETACTIVE SCHEME_CURRENT',
+      applied: 'unknown',
+    },
+    {
+      id: 'bloat-edge-startup-boost',
+      category: 'bloatware',
+      title: 'Disable Microsoft Edge Startup Boost & Background Resident Mode',
+      description: 'Stops Edge from pre-launching hidden WebView/browser processes on boot when you are not using Edge.',
+      sourceInspiration: 'Builtbybel/Bloatynosy',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\\StartupBoostEnabled',
+      originalValue: '1 (Background Resident)',
+      desiredValue: '0 (Disabled)',
+      applyScript:
+        'New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge" -Force | Out-Null; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge" -Name "StartupBoostEnabled" -Value 0 -Type DWord; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge" -Name "BackgroundModeEnabled" -Value 0 -Type DWord',
+      undoScript:
+        'Remove-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge" -Name "StartupBoostEnabled","BackgroundModeEnabled" -ErrorAction SilentlyContinue',
+      applied: 'unknown',
+    },
+    {
+      id: 'bloat-disable-gamebar-dvr-policy',
+      category: 'bloatware',
+      title: 'Disable Xbox GameDVR Policy & Background Capture Hook',
+      description: 'Sets official GameDVR AllowGameDVR=0 policy to stop background video encoder hooks during gameplay.',
+      sourceInspiration: 'ChrisTitusTech/winutil',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR\\AllowGameDVR',
+      originalValue: '1 (Allowed)',
+      desiredValue: '0 (Disabled)',
+      applyScript:
+        'New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR" -Force | Out-Null; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR" -Name "AllowGameDVR" -Value 0 -Type DWord',
+      undoScript:
+        'Remove-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR" -Name "AllowGameDVR" -ErrorAction SilentlyContinue',
+      applied: 'unknown',
+    },
+    {
+      id: 'sys-block-wu-auto-reboot',
+      category: 'network-services',
+      title: 'Block Forced Windows Update Auto-Reboots While Logged In',
+      description: 'Sets NoAutoRebootWithLoggedOnUsers=1 so long builds, local LLMs, and VMs are never interrupted by surprise reboots.',
+      sourceInspiration: 'ChrisTitusTech/winutil',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\\NoAutoRebootWithLoggedOnUsers',
+      originalValue: '0 (Auto-Restart Allowed)',
+      desiredValue: '1 (Require Manual Reboot)',
+      applyScript:
+        'New-Item -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU" -Force | Out-Null; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU" -Name "NoAutoRebootWithLoggedOnUsers" -Value 1 -Type DWord',
+      undoScript:
+        'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU" -Name "NoAutoRebootWithLoggedOnUsers" -Value 0 -Type DWord -ErrorAction SilentlyContinue',
+      applied: 'unknown',
+    },
+    {
+      id: 'pwr-high-perf-overlay',
+      category: 'power-storage',
+      title: 'Activate Best Performance Power Overlay (Modern Standby Safe)',
+      description: 'Activates Windows Best Performance power overlay (ded574b5) on Modern Standby laptops & desktops without breaking sleep.',
+      sourceInspiration: 'Microsoft PowerCfg Docs',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'powercfg /setoverlayscheme ded574b5-45a0-4f42-8737-46345c09c238',
+      originalValue: 'Balanced Overlay',
+      desiredValue: 'Best Performance Overlay',
+      applyScript:
+        'powercfg /setoverlayscheme ded574b5-45a0-4f42-8737-46345c09c238',
+      undoScript:
+        'powercfg /setoverlayscheme 00000000-0000-0000-0000-000000000000',
+      applied: 'unknown',
+    },
+    {
+      id: 'priv-disable-lockscreen-tips',
+      category: 'privacy',
+      title: 'Disable Lock Screen Spotlight Ads, Tips & Fun Facts',
+      description: 'Removes promotional overlays and suggested tips from the Windows lock screen and Settings pages.',
+      sourceInspiration: 'Raphire/Win11Debloat',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager\\RotatingLockScreenOverlayEnabled',
+      originalValue: '1 (Tips Enabled)',
+      desiredValue: '0 (Clean Lock Screen)',
+      applyScript:
+        '$p="HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager"; Set-ItemProperty -Path $p -Name "RotatingLockScreenOverlayEnabled" -Value 0 -Type DWord -ErrorAction SilentlyContinue; Set-ItemProperty -Path $p -Name "SubscribedContent-338387Enabled" -Value 0 -Type DWord -ErrorAction SilentlyContinue; Set-ItemProperty -Path $p -Name "SubscribedContent-338393Enabled" -Value 0 -Type DWord -ErrorAction SilentlyContinue',
+      undoScript:
+        '$p="HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager"; Set-ItemProperty -Path $p -Name "RotatingLockScreenOverlayEnabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue',
+      applied: 'unknown',
+    },
+    {
+      id: 'ui-disable-snap-clutter',
+      category: 'ui-explorer',
+      title: 'Disable Start Menu Recommendations & Promoted Feed',
+      description: 'Hides Windows 11 Start Menu sponsored/iris recommendation banners for a clean application launcher.',
+      sourceInspiration: 'Raphire/Win11Debloat',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\Start_IrisRecommendations',
+      originalValue: '1 (Shown)',
+      desiredValue: '0 (Hidden)',
+      applyScript:
+        'Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" -Name "Start_IrisRecommendations" -Value 0 -Type DWord -ErrorAction SilentlyContinue; Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" -Name "Start_AccountNotifications" -Value 0 -Type DWord -ErrorAction SilentlyContinue',
+      undoScript:
+        'Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" -Name "Start_IrisRecommendations" -Value 1 -Type DWord -ErrorAction SilentlyContinue',
+      applied: 'unknown',
+    },
+    {
+      id: 'sec-disable-remote-assistance',
+      category: 'privacy',
+      title: 'Disable Windows Remote Assistance (Attack Surface Reduction)',
+      description: 'Sets fAllowToGetHelp=0 to close unsolicited Remote Assistance invitation handlers on workstations.',
+      sourceInspiration: 'CIS Windows 11 Benchmark',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Remote Assistance\\fAllowToGetHelp',
+      originalValue: '1 (Allowed)',
+      desiredValue: '0 (Disabled)',
+      applyScript:
+        'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Remote Assistance" -Name "fAllowToGetHelp" -Value 0 -Type DWord',
+      undoScript:
+        'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Remote Assistance" -Name "fAllowToGetHelp" -Value 1 -Type DWord',
+      applied: 'unknown',
+    },
+    {
+      id: 'dev-verbose-boot-status',
+      category: 'ui-explorer',
+      title: 'Enable Verbose Windows Boot, Logon & Shutdown Diagnostics',
+      description: 'Shows exact service/driver steps during startup and shutdown instead of a generic spinner — invaluable for debugging.',
+      sourceInspiration: 'Sysinternals / IT Pro Best Practices',
+      safetyTier: 'safe',
+      requiresRestart: false,
+      registryTarget: 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\VerboseStatus',
+      originalValue: '0 (Generic Spinner)',
+      desiredValue: '1 (Detailed Service Status)',
+      applyScript:
+        'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" -Name "VerboseStatus" -Value 1 -Type DWord',
+      undoScript:
+        'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" -Name "VerboseStatus" -Value 0 -Type DWord',
+      applied: 'unknown',
+    },
+    {
+      id: 'net-tcp-autotuning-normal',
+      category: 'network-services',
+      title: 'Optimize Windows TCP Auto-Tuning & Disable Window Heuristics',
+      description: 'Ensures optimal TCP Receive Window Auto-Tuning (normal) and disables legacy bandwidth-throttling heuristics.',
+      sourceInspiration: 'hellzerg/optimizer',
+      safetyTier: 'moderate',
+      requiresRestart: false,
+      registryTarget: 'netsh int tcp set global autotuninglevel=normal',
+      originalValue: 'Default / Heuristics Enabled',
+      desiredValue: 'Normal Auto-Tuning · Heuristics Disabled',
+      applyScript:
+        'netsh int tcp set global autotuninglevel=normal; netsh int tcp set heuristics disabled',
+      undoScript:
+        'netsh int tcp set global autotuninglevel=normal; netsh int tcp set heuristics default',
       applied: 'unknown',
     },
   ];
@@ -535,7 +1495,7 @@ export function getGamingOptimizerCatalog(): GamingSettingItem[] {
       currentValue: 'Unknown',
       requiresRestart: false,
       applyFpsScript:
-        'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile" -Name "NetworkThrottlingIndex" -Value 0xffffffff -Type DWord; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile" -Name "SystemResponsiveness" -Value 0 -Type DWord; $g="HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games"; Set-ItemProperty -Path $g -Name "GPU Priority" -Value 8 -Type DWord; Set-ItemProperty -Path $g -Name "Priority" -Value 6 -Type DWord; Set-ItemProperty -Path $g -Name "SFIO Priority" -Value "High"',
+        'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile" -Name "NetworkThrottlingIndex" -Value 0xffffffff -Type DWord; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile" -Name "SystemResponsiveness" -Value 10 -Type DWord; $g="HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games"; Set-ItemProperty -Path $g -Name "GPU Priority" -Value 8 -Type DWord; Set-ItemProperty -Path $g -Name "Priority" -Value 6 -Type DWord; Set-ItemProperty -Path $g -Name "SFIO Priority" -Value "High"',
       applyVisualsScript:
         'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile" -Name "SystemResponsiveness" -Value 10 -Type DWord; $g="HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games"; Set-ItemProperty -Path $g -Name "GPU Priority" -Value 8 -Type DWord',
       revertDefaultScript:
@@ -545,7 +1505,7 @@ export function getGamingOptimizerCatalog(): GamingSettingItem[] {
       id: 'win-power-plan',
       group: 'windows-subsystem',
       title: 'Windows Power Plan & CPU Core Parking',
-      description: 'Switches to Ultimate Performance (FPS) or High Performance (Visuals) to avoid CPU frequency boost lag.',
+      description: 'Switches to Ultimate Performance (FPS) or High Performance (Visuals) — automatically captures duplicated GUID & supports Modern Standby S0 overlays.',
       registryOrTool: 'powercfg /setactive',
       fpsValue: 'Ultimate Performance',
       visualsValue: 'High Performance',
@@ -553,15 +1513,17 @@ export function getGamingOptimizerCatalog(): GamingSettingItem[] {
       currentValue: 'Unknown',
       requiresRestart: false,
       applyFpsScript:
-        'powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14e499705 | Out-Null; powercfg -setactive e9a42b02-d5df-448d-aa00-03f14e499705',
-      applyVisualsScript: 'powercfg -setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c',
-      revertDefaultScript: 'powercfg -setactive 381b4222-f694-41f0-9685-ff5bb260df2e',
+        '$dup = (powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14e499705 2>$null | Out-String); if ($dup -match "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})") { powercfg -setactive $matches[1] } else { powercfg /setoverlayscheme ded574b5-45a0-4f42-8737-46345c09c238 }',
+      applyVisualsScript:
+        '$hi = (powercfg /list | Select-String "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"); if ($hi) { powercfg -setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c } else { powercfg /setoverlayscheme ded574b5-45a0-4f42-8737-46345c09c238 }',
+      revertDefaultScript:
+        'powercfg -setactive 381b4222-f694-41f0-9685-ff5bb260df2e; powercfg /setoverlayscheme 00000000-0000-0000-0000-000000000000',
     },
     {
       id: 'win-game-mode-fso',
       group: 'windows-subsystem',
       title: 'Windows Game Mode & GameDVR Background Recording',
-      description: 'Enables AutoGameMode while turning off Xbox GameDVR background capture overhead to prevent VRAM/encode spikes.',
+      description: 'Enables AutoGameMode while turning off Xbox GameDVR background capture overhead (safely merges DirectXUserGlobalSettings).',
       registryOrTool: 'HKCU\\Software\\Microsoft\\GameBar\\AllowAutoGameMode',
       fpsValue: 'GameMode ON · DVR OFF',
       visualsValue: 'GameMode ON · AutoHDR Ready',
@@ -569,9 +1531,9 @@ export function getGamingOptimizerCatalog(): GamingSettingItem[] {
       currentValue: 'Unknown',
       requiresRestart: false,
       applyFpsScript:
-        'Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\GameBar" -Name "AllowAutoGameMode" -Value 1 -Type DWord -ErrorAction SilentlyContinue; Set-ItemProperty -Path "HKCU:\\System\\GameConfigStore" -Name "GameDVR_Enabled" -Value 0 -Type DWord -ErrorAction SilentlyContinue',
+        'New-Item -Path "HKCU:\\Software\\Microsoft\\GameBar" -Force | Out-Null; Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\GameBar" -Name "AllowAutoGameMode" -Value 1 -Type DWord -ErrorAction SilentlyContinue; New-Item -Path "HKCU:\\System\\GameConfigStore" -Force | Out-Null; Set-ItemProperty -Path "HKCU:\\System\\GameConfigStore" -Name "GameDVR_Enabled" -Value 0 -Type DWord -ErrorAction SilentlyContinue',
       applyVisualsScript:
-        'Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\GameBar" -Name "AllowAutoGameMode" -Value 1 -Type DWord -ErrorAction SilentlyContinue; Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\DirectX\\UserGpuPreferences" -Name "DirectXUserGlobalSettings" -Value "VRROptimizeEnable=1;AutoHDREnable=1;" -Type String -ErrorAction SilentlyContinue',
+        'New-Item -Path "HKCU:\\Software\\Microsoft\\GameBar" -Force | Out-Null; Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\GameBar" -Name "AllowAutoGameMode" -Value 1 -Type DWord -ErrorAction SilentlyContinue; $dxPath="HKCU:\\Software\\Microsoft\\DirectX\\UserGpuPreferences"; New-Item -Path $dxPath -Force | Out-Null; $cur=[string](Get-ItemPropertyValue -Path $dxPath -Name "DirectXUserGlobalSettings" -ErrorAction SilentlyContinue); $map=@{}; foreach($kv in ($cur -split ";")){ if($kv -match "^([^=]+)=(.*)$"){ $map[$matches[1].Trim()]=$matches[2].Trim() } }; $map["VRROptimizeEnable"]="1"; $map["AutoHDREnable"]="1"; $merged=(($map.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ";") + ";"; Set-ItemProperty -Path $dxPath -Name "DirectXUserGlobalSettings" -Value $merged -Type String',
       revertDefaultScript:
         'Set-ItemProperty -Path "HKCU:\\System\\GameConfigStore" -Name "GameDVR_Enabled" -Value 1 -Type DWord -ErrorAction SilentlyContinue',
     },
@@ -579,7 +1541,7 @@ export function getGamingOptimizerCatalog(): GamingSettingItem[] {
       id: 'nv-telemetry-strip',
       group: 'nvidia',
       title: 'NVIDIA Telemetry Strip (NVCleanstall Pattern)',
-      description: 'Stops & disables NvTelemetryContainer background telemetry tasks without affecting ShadowPlay or Reflex.',
+      description: 'Safely checks and disables legacy NvTelemetryContainer service if present (no-op on newer DCH 460+ drivers where removed).',
       registryOrTool: 'Service: NvTelemetryContainer',
       fpsValue: 'Disabled',
       visualsValue: 'Disabled',
@@ -587,11 +1549,11 @@ export function getGamingOptimizerCatalog(): GamingSettingItem[] {
       currentValue: 'Unknown',
       requiresRestart: false,
       applyFpsScript:
-        'Stop-Service NvTelemetryContainer -ErrorAction SilentlyContinue; Set-Service NvTelemetryContainer -StartupType Disabled -ErrorAction SilentlyContinue',
+        '$s = Get-Service NvTelemetryContainer -ErrorAction SilentlyContinue; if ($s) { Stop-Service $s.Name -ErrorAction SilentlyContinue; Set-Service $s.Name -StartupType Disabled -ErrorAction SilentlyContinue } else { Write-Output "NvTelemetryContainer not installed (modern NVIDIA DCH driver)." }',
       applyVisualsScript:
-        'Stop-Service NvTelemetryContainer -ErrorAction SilentlyContinue; Set-Service NvTelemetryContainer -StartupType Disabled -ErrorAction SilentlyContinue',
+        '$s = Get-Service NvTelemetryContainer -ErrorAction SilentlyContinue; if ($s) { Stop-Service $s.Name -ErrorAction SilentlyContinue; Set-Service $s.Name -StartupType Disabled -ErrorAction SilentlyContinue } else { Write-Output "NvTelemetryContainer not installed (modern NVIDIA DCH driver)." }',
       revertDefaultScript:
-        'Set-Service NvTelemetryContainer -StartupType Automatic -ErrorAction SilentlyContinue',
+        '$s = Get-Service NvTelemetryContainer -ErrorAction SilentlyContinue; if ($s) { Set-Service $s.Name -StartupType Automatic -ErrorAction SilentlyContinue }',
     },
     {
       id: 'nv-drs-profile',
@@ -638,10 +1600,11 @@ async function runQuickPwsh(script: string, timeoutMs = 8000): Promise<{ ok: boo
     return { ok: false, stdout: '', stderr: 'Non-Windows host' };
   }
   try {
+    const encoded = encodePwshCommand(script);
     const { stdout, stderr } = await execFileAsync(
       resolveWindowsBinary('pwsh'),
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { timeout: timeoutMs, maxBuffer: 512 * 1024, windowsHide: true, env: buildWindowsAugmentedEnv() }
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, windowsHide: true, env: buildWindowsAugmentedEnv() }
     );
     return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() };
   } catch (err: unknown) {
@@ -664,9 +1627,14 @@ export async function probeWindowsSuiteEnvironment(): Promise<WinSuiteEnvProbe> 
     powershellAvailable: process.platform === 'win32',
     wingetInstalled: false,
     wingetVersion: null,
+    chocoInstalled: false,
+    chocoVersion: null,
+    scoopInstalled: false,
+    scoopVersion: null,
     gpuVendor: 'unknown',
     gpuName: 'No discrete GPU detected in container sandbox',
     gpuDriverVersion: 'N/A',
+    gpus: [],
     checkedAt: new Date().toISOString(),
   };
 
@@ -675,36 +1643,113 @@ export async function probeWindowsSuiteEnvironment(): Promise<WinSuiteEnvProbe> 
   }
 
   const probeScript = [
+    '$ErrorActionPreference = "SilentlyContinue"',
     '$os = Get-CimInstance Win32_OperatingSystem',
-    '$gpu = Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,DriverVersion',
+    '$vramMap = @{}',
+    'Get-ChildItem "HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*" -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; if ($p.DriverDesc -and $p."HardwareInformation.qwMemorySize") { $vramMap[$p.DriverDesc] = [int64]$p."HardwareInformation.qwMemorySize" } }',
+    '$gpus = @(Get-CimInstance Win32_VideoController | ForEach-Object { $qw = $vramMap[$_.Name]; [PSCustomObject]@{ Name=$_.Name; DriverVersion=$_.DriverVersion; AdapterRAM=$(if($qw -and $qw -gt 0){$qw}else{$_.AdapterRAM}); PNPDeviceID=$_.PNPDeviceID } })',
+    '$pnpGpus = @(Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceClass -eq "DISPLAY" -and $_.DeviceName } | Select-Object @{N="Name";E={$_.DeviceName}},DriverVersion,@{N="PNPDeviceID";E={$_.DeviceID}})',
     '$adm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
     '$wg = (Get-Command winget -ErrorAction SilentlyContinue)',
     '$wgVer = if ($wg) { (& winget --version 2>$null) } else { "" }',
-    '[PSCustomObject]@{ caption = $os.Caption; build = $os.BuildNumber; ver = $os.Version; elevated = [bool]$adm; gpuName = $gpu.Name; gpuDriver = $gpu.DriverVersion; winget = [bool]$wg; wingetVer = [string]$wgVer } | ConvertTo-Json -Compress',
+    '$ch = (Get-Command choco -ErrorAction SilentlyContinue)',
+    '$chVer = if ($ch) { (& choco --version 2>$null | Select-Object -First 1) } else { "" }',
+    '$sc = (Get-Command scoop -ErrorAction SilentlyContinue)',
+    '$scVer = if ($sc) { (& scoop --version 2>$null | Select-Object -First 1) } else { "" }',
+    '[PSCustomObject]@{ caption = $os.Caption; build = $os.BuildNumber; ver = $os.Version; elevated = [bool]$adm; gpus = $gpus; pnpGpus = $pnpGpus; winget = [bool]$wg; wingetVer = [string]$wgVer; choco = [bool]$ch; chocoVer = [string]$chVer; scoop = [bool]$sc; scoopVer = [string]$scVer } | ConvertTo-Json -Compress -Depth 3',
   ].join('; ');
 
-  const res = await runQuickPwsh(probeScript, 8000);
-  if (!res.ok || !res.stdout) return base;
+  const [res, nvSmiRes] = await Promise.all([
+    runQuickPwsh(probeScript, 8000),
+    execFileAsync(
+      resolveWindowsBinary('nvidia-smi'),
+      ['--query-gpu=name,driver_version,memory.total', '--format=csv,noheader,nounits'],
+      { timeout: 3500, windowsHide: true, env: buildWindowsAugmentedEnv() }
+    ).catch(() => null),
+  ]);
+
+  const adapters: HostGpuAdapter[] = [];
+  const seenNames = new Set<string>();
+  let parsed: {
+    caption?: string;
+    build?: string;
+    ver?: string;
+    elevated?: boolean;
+    gpus?: Array<{ Name?: string; DriverVersion?: string; AdapterRAM?: number; PNPDeviceID?: string }>;
+    pnpGpus?: Array<{ Name?: string; DriverVersion?: string; PNPDeviceID?: string }>;
+    winget?: boolean;
+    wingetVer?: string;
+    choco?: boolean;
+    chocoVer?: string;
+    scoop?: boolean;
+    scoopVer?: string;
+  } = {};
+
+  if (res.ok && res.stdout) {
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      parsed = {};
+    }
+  }
+
   try {
-    const parsed = JSON.parse(res.stdout) as {
-      caption?: string;
-      build?: string;
-      ver?: string;
-      elevated?: boolean;
-      gpuName?: string;
-      gpuDriver?: string;
-      winget?: boolean;
-      wingetVer?: string;
-    };
-    const gpuName = parsed.gpuName || 'Standard Display Adapter';
-    const lowerGpu = gpuName.toLowerCase();
-    const gpuVendor: WinSuiteEnvProbe['gpuVendor'] = lowerGpu.includes('nvidia')
-      ? 'nvidia'
-      : lowerGpu.includes('amd') || lowerGpu.includes('radeon')
-        ? 'amd'
-        : lowerGpu.includes('intel')
-          ? 'intel'
-          : 'unknown';
+    const rawGpus = [
+      ...(Array.isArray(parsed.gpus) ? parsed.gpus : parsed.gpus ? [parsed.gpus] : []),
+      ...(Array.isArray(parsed.pnpGpus) ? parsed.pnpGpus : parsed.pnpGpus ? [parsed.pnpGpus] : []),
+    ];
+
+    for (const g of rawGpus) {
+      const name = String(g?.Name || '').trim();
+      if (!name || /microsoft basic|remote display|parsec virtual/i.test(name)) continue;
+      if (seenNames.has(name.toLowerCase())) continue;
+      seenNames.add(name.toLowerCase());
+      const vendor = detectGpuVendor(name, String(g?.PNPDeviceID || ''));
+      const rawVer = String(g?.DriverVersion || 'Unknown').trim();
+      const vramMb =
+        typeof (g as { AdapterRAM?: number })?.AdapterRAM === 'number' &&
+        (g as { AdapterRAM?: number }).AdapterRAM! > 0
+          ? Math.round((g as { AdapterRAM?: number }).AdapterRAM! / (1024 * 1024))
+          : undefined;
+      adapters.push({
+        name,
+        vendor,
+        driverVersion: vendor === 'nvidia' ? normalizeNvidiaDriverVersion(rawVer) : rawVer,
+        vramMb,
+        isDiscrete: vendor === 'nvidia' || vendor === 'amd',
+      });
+    }
+
+    // Merge nvidia-smi direct discovery so hybrid Intel + NVIDIA laptops ALWAYS include NVIDIA
+    if (nvSmiRes?.stdout) {
+      for (const line of nvSmiRes.stdout.trim().split(/\r?\n/)) {
+        const parts = line.split(',').map((s) => s.trim());
+        const nvName = parts[0];
+        const nvDriver = parts[1];
+        const nvVram = Number(parts[2]);
+        if (!nvName) continue;
+        const existingNv = adapters.find((a) => a.vendor === 'nvidia');
+        if (existingNv) {
+          if (nvDriver) existingNv.driverVersion = nvDriver;
+          if (Number.isFinite(nvVram) && nvVram > 0) existingNv.vramMb = Math.round(nvVram);
+        } else {
+          adapters.unshift({
+            name: nvName,
+            vendor: 'nvidia',
+            driverVersion: nvDriver || 'Unknown',
+            vramMb: Number.isFinite(nvVram) && nvVram > 0 ? Math.round(nvVram) : undefined,
+            isDiscrete: true,
+          });
+        }
+      }
+    }
+
+    adapters.sort((a, b) => {
+      const rank = (v: HostGpuAdapter['vendor']) => (v === 'nvidia' ? 4 : v === 'amd' ? 3 : v === 'intel' ? 2 : 1);
+      return rank(b.vendor) - rank(a.vendor);
+    });
+
+    const preferred = selectPreferredGpu(adapters);
     return {
       platform: process.platform,
       osVersion: parsed.ver || os.release(),
@@ -714,9 +1759,14 @@ export async function probeWindowsSuiteEnvironment(): Promise<WinSuiteEnvProbe> 
       powershellAvailable: true,
       wingetInstalled: Boolean(parsed.winget),
       wingetVersion: parsed.wingetVer || null,
-      gpuVendor,
-      gpuName,
-      gpuDriverVersion: parsed.gpuDriver || 'Unknown',
+      chocoInstalled: Boolean(parsed.choco),
+      chocoVersion: parsed.chocoVer || null,
+      scoopInstalled: Boolean(parsed.scoop),
+      scoopVersion: parsed.scoopVer || null,
+      gpuVendor: preferred?.vendor ?? 'unknown',
+      gpuName: preferred?.name ?? 'Standard Display Adapter',
+      gpuDriverVersion: preferred?.driverVersion ?? 'Unknown',
+      gpus: adapters,
       checkedAt: new Date().toISOString(),
     };
   } catch {
@@ -725,24 +1775,49 @@ export async function probeWindowsSuiteEnvironment(): Promise<WinSuiteEnvProbe> 
 }
 
 // ============================================================================
-// 5. Drivers & Software Updates (WinGet + winget.run + WUA COM + GPU Check)
+// 5. Drivers & Software Updates (WinGet + winget.run + Chocolatey + Scoop + WUA COM + MS Catalog + NVIDIA WHQL)
 // ============================================================================
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 5000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'MoneyDeck-Updater/1.0 (Windows; Win64; x64)',
+        ...(init.headers || {}),
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function fetchWingetRunPackages(query = 'driver'): Promise<SoftwarePackageUpdate[]> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
-    const resp = await fetch(`https://api.winget.run/v2/packages?query=${encodeURIComponent(query)}&take=12`, {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    clearTimeout(timer);
+    const resp = await fetchWithTimeout(
+      `https://api.winget.run/v2/packages?query=${encodeURIComponent(query)}&take=10`,
+      { headers: { Accept: 'application/json' } },
+      5000
+    );
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
       Packages?: Array<{
         Id?: string;
         Versions?: string[];
-        Latest?: { Name?: string; Publisher?: string; ReleaseNotesUrl?: string; Homepage?: string };
+        Latest?: {
+          Name?: string;
+          Publisher?: string;
+          Description?: string;
+          ReleaseNotesUrl?: string;
+          Homepage?: string;
+        };
       }>;
     };
     if (!Array.isArray(data.Packages)) return [];
@@ -754,6 +1829,8 @@ async function fetchWingetRunPackages(query = 'driver'): Promise<SoftwarePackage
       source: 'winget.run' as const,
       publisher: p.Latest?.Publisher || p.Id!.split('.')[0] || 'Publisher',
       hasUpdate: false,
+      installCommand: buildPackageInstallCommand(p.Id!, 'winget.run'),
+      description: p.Latest?.Description,
       releaseNotesUrl: p.Latest?.ReleaseNotesUrl,
       homepageUrl: p.Latest?.Homepage,
     }));
@@ -762,16 +1839,771 @@ async function fetchWingetRunPackages(query = 'driver'): Promise<SoftwarePackage
   }
 }
 
+async function fetchChocolateyPackages(query = 'nvidia'): Promise<SoftwarePackageUpdate[]> {
+  try {
+    const sanitizedTerm = query.replace(/'/g, '').trim() || 'git';
+    const url =
+      `https://community.chocolatey.org/api/v2/Search()` +
+      `?searchTerm=${encodeURIComponent(`'${sanitizedTerm}'`)}` +
+      `&targetFramework=%27%27&includePrerelease=false&$filter=IsLatestVersion&$skip=0&$top=8`;
+    const resp = await fetchWithTimeout(
+      url,
+      { headers: { Accept: 'application/atom+xml, application/xml' } },
+      5500
+    );
+    if (!resp.ok) return [];
+    const xml = await resp.text();
+    return parseChocolateyAtomFeed(xml);
+  } catch {
+    return [];
+  }
+}
+
+interface ScoopBucketIndexCache {
+  fetchedAt: number;
+  entries: Array<{ bucket: 'main' | 'extras'; name: string }>;
+}
+
+let scoopBucketCache: ScoopBucketIndexCache | null = null;
+
+async function getScoopBucketIndex(): Promise<Array<{ bucket: 'main' | 'extras'; name: string }>> {
+  const now = Date.now();
+  if (scoopBucketCache && now - scoopBucketCache.fetchedAt < 30 * 60_000) {
+    return scoopBucketCache.entries;
+  }
+  const buckets: Array<{ bucket: 'main' | 'extras'; repo: string }> = [
+    { bucket: 'main', repo: 'ScoopInstaller/Main' },
+    { bucket: 'extras', repo: 'ScoopInstaller/Extras' },
+  ];
+  const collected: Array<{ bucket: 'main' | 'extras'; name: string }> = [];
+  await Promise.all(
+    buckets.map(async (b) => {
+      try {
+        const r = await fetchWithTimeout(
+          `https://api.github.com/repos/${b.repo}/git/trees/master?recursive=1`,
+          { headers: { Accept: 'application/vnd.github+json' } },
+          5500
+        );
+        if (!r.ok) return;
+        const data = (await r.json()) as { tree?: Array<{ path?: string }> };
+        for (const node of data.tree ?? []) {
+          if (node.path && node.path.startsWith('bucket/') && node.path.endsWith('.json')) {
+            collected.push({ bucket: b.bucket, name: node.path.slice(7, -5) });
+          }
+        }
+      } catch {
+        // ignore GitHub rate limit / network issues
+      }
+    })
+  );
+  if (collected.length > 0) {
+    scoopBucketCache = { fetchedAt: now, entries: collected };
+  }
+  return collected;
+}
+
+async function fetchScoopBucketPackages(query = 'git'): Promise<SoftwarePackageUpdate[]> {
+  const term = query.trim().toLowerCase() || 'git';
+  const index = await getScoopBucketIndex();
+  let candidates: Array<{ bucket: 'main' | 'extras'; name: string }> = [];
+
+  if (index.length > 0) {
+    const exact = index.filter((e) => e.name.toLowerCase() === term);
+    const prefix = index.filter(
+      (e) => e.name.toLowerCase().startsWith(term) && e.name.toLowerCase() !== term
+    );
+    const partial = index.filter(
+      (e) =>
+        e.name.toLowerCase().includes(term) &&
+        !e.name.toLowerCase().startsWith(term)
+    );
+    candidates = [...exact, ...prefix, ...partial].slice(0, 6);
+  } else {
+    // Fallback direct raw manifest check if GitHub tree index is rate-limited
+    const slug = term.replace(/[^a-z0-9._-]/g, '-').replace(/^-+|-+$/g, '');
+    if (slug) {
+      candidates = [
+        { bucket: 'main', name: slug },
+        { bucket: 'extras', name: slug },
+      ];
+    }
+  }
+
+  const settled = await Promise.allSettled(
+    candidates.map(async (cand): Promise<SoftwarePackageUpdate | null> => {
+      const repo = cand.bucket === 'extras' ? 'ScoopInstaller/Extras' : 'ScoopInstaller/Main';
+      const rawUrl = `https://raw.githubusercontent.com/${repo}/master/bucket/${encodeURIComponent(cand.name)}.json`;
+      const resp = await fetchWithTimeout(rawUrl, {}, 4000);
+      if (!resp.ok) return null;
+      const manifest = (await resp.json()) as {
+        version?: string;
+        description?: string;
+        homepage?: string;
+      };
+      if (!manifest.version) return null;
+      const qualifiedId = cand.bucket === 'extras' ? `extras/${cand.name}` : cand.name;
+      return {
+        id: qualifiedId,
+        name: cand.name,
+        installedVersion: 'Catalog',
+        availableVersion: manifest.version,
+        source: 'scoop',
+        publisher: `Scoop (${cand.bucket})`,
+        hasUpdate: false,
+        installCommand: buildPackageInstallCommand(qualifiedId, 'scoop'),
+        description: manifest.description,
+        homepageUrl: manifest.homepage,
+        releaseNotesUrl: `https://github.com/${repo}/blob/master/bucket/${encodeURIComponent(cand.name)}.json`,
+      };
+    })
+  );
+
+  return settled
+    .filter((r): r is PromiseFulfilledResult<SoftwarePackageUpdate | null> => r.status === 'fulfilled')
+    .map((r) => r.value)
+    .filter((v): v is SoftwarePackageUpdate => v !== null);
+}
+
+let hardwareIdIndexCache: { fetchedAt: number; index: HardwareIdIndex } | null = null;
+
+async function getHardwareIdIndex(): Promise<HardwareIdIndex> {
+  const now = Date.now();
+  if (hardwareIdIndexCache && now - hardwareIdIndexCache.fetchedAt < 60 * 60_000) {
+    return hardwareIdIndexCache.index;
+  }
+
+  const empty: HardwareIdIndex = {
+    pciVendors: new Map(),
+    pciDevices: new Map(),
+    usbVendors: new Map(),
+    usbDevices: new Map(),
+  };
+
+  const [pciRes, usbRes] = await Promise.allSettled([
+    (async () => {
+      const r = await fetchWithTimeout(
+        'https://raw.githubusercontent.com/pciutils/pciids/master/pci.ids',
+        {},
+        5500
+      );
+      if (r.ok) return r.text();
+      const mirror = await fetchWithTimeout('https://pci-ids.ucw.cz/v2.2/pci.ids', {}, 5500);
+      return mirror.ok ? mirror.text() : '';
+    })(),
+    (async () => {
+      const r = await fetchWithTimeout(
+        'https://raw.githubusercontent.com/systemd/systemd/main/hwdb.d/usb.ids',
+        {},
+        5500
+      );
+      return r.ok ? r.text() : '';
+    })(),
+  ]);
+
+  if (pciRes.status === 'fulfilled' && pciRes.value) {
+    const parsed = parseIdsDatabaseText(pciRes.value);
+    empty.pciVendors = parsed.vendors;
+    empty.pciDevices = parsed.devices;
+  }
+  if (usbRes.status === 'fulfilled' && usbRes.value) {
+    const parsed = parseIdsDatabaseText(usbRes.value);
+    empty.usbVendors = parsed.vendors;
+    empty.usbDevices = parsed.devices;
+  }
+
+  if (empty.pciVendors.size > 0 || empty.usbVendors.size > 0) {
+    hardwareIdIndexCache = { fetchedAt: now, index: empty };
+  }
+  return empty;
+}
+
+let intelDsaPackagesCache: { fetchedAt: number; packages: IntelDsaPackageEntry[] } | null = null;
+
+async function getIntelDsaCatalog(): Promise<IntelDsaPackageEntry[]> {
+  const now = Date.now();
+  if (intelDsaPackagesCache && now - intelDsaPackagesCache.fetchedAt < 30 * 60_000) {
+    return intelDsaPackagesCache.packages;
+  }
+  try {
+    const resp = await fetchWithTimeout('https://dsadata.intel.com/data/en/products.json', {}, 6500);
+    if (!resp.ok) return intelDsaPackagesCache?.packages ?? [];
+    const zipBuf = Buffer.from(await resp.arrayBuffer());
+    const jsonText = extractZipEntryText(zipBuf, 'software-configurations.json');
+    if (!jsonText) return intelDsaPackagesCache?.packages ?? [];
+    const parsed = JSON.parse(jsonText);
+    if (!Array.isArray(parsed)) return [];
+    intelDsaPackagesCache = { fetchedAt: now, packages: parsed as IntelDsaPackageEntry[] };
+    return intelDsaPackagesCache.packages;
+  } catch {
+    return intelDsaPackagesCache?.packages ?? [];
+  }
+}
+
+async function fetchNvidiaWhqlDrivers(
+  env: WinSuiteEnvProbe,
+  parsedQueryHwid: ParsedHardwareId | null,
+  rawQuery: string,
+  hostDevices: HostHardwareDevice[]
+): Promise<HardwareDriverItem[]> {
+  try {
+    const nvidiaAdapter = (env.gpus ?? []).find((g) => g.vendor === 'nvidia');
+    const nvidiaPnpDev = hostDevices.find((d) => /10de|nvidia/i.test(`${d.hardwareId} ${d.manufacturer} ${d.deviceName}`));
+    const hasNvidiaHardware = Boolean(nvidiaAdapter || env.gpuVendor === 'nvidia' || nvidiaPnpDev);
+
+    // Strictly skip NVIDIA feed if user searched a non-NVIDIA HWID, OR if scanning host hardware without an NVIDIA GPU
+    if (parsedQueryHwid && parsedQueryHwid.vendorId !== '10de') {
+      return [];
+    }
+    const userRequestedNvidia = /nvidia|geforce|rtx|gtx|quadro/i.test(rawQuery);
+    if (!hasNvidiaHardware && !(parsedQueryHwid?.vendorId === '10de') && !userRequestedNvidia) {
+      return [];
+    }
+
+    const matchedName =
+      nvidiaAdapter?.name ||
+      nvidiaPnpDev?.resolvedDevice ||
+      nvidiaPnpDev?.deviceName ||
+      (env.gpuVendor === 'nvidia' ? env.gpuName : rawQuery || 'GeForce RTX');
+    const nvQuery = resolveNvidiaQueryParams(matchedName, env.osBuild);
+
+    // Dynamic GeForce Game Ready WHQL lookup matched to detected GPU series, Desktop/Laptop & Win10/11
+    const url =
+      'https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php' +
+      `?func=DriverManualLookup&psid=${nvQuery.psid}&pfid=${nvQuery.pfid}&osID=${nvQuery.osID}&languageCode=1033&beta=null&isWHQL=1&dltype=-1&dch=1&upCRD=0&qnf=0&ctk=null&sort1=0&numberOfResults=2`;
+    const resp = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, 5000);
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      IDS?: Array<{
+        downloadInfo?: {
+          ID?: string;
+          Name?: string;
+          Version?: string;
+          ReleaseDateTime?: string;
+          DownloadURL?: string;
+          DetailsURL?: string;
+        };
+      }>;
+    };
+    const rawInstalledVer =
+      nvidiaAdapter?.driverVersion ||
+      (nvidiaPnpDev ? normalizeNvidiaDriverVersion(nvidiaPnpDev.driverVersion) : '') ||
+      (env.gpuVendor === 'nvidia' ? normalizeNvidiaDriverVersion(env.gpuDriverVersion) : '');
+    const installedNormalized =
+      rawInstalledVer && rawInstalledVer !== 'N/A' && rawInstalledVer !== 'Unknown'
+        ? normalizeNvidiaDriverVersion(rawInstalledVer)
+        : '';
+
+    const items: HardwareDriverItem[] = [];
+    for (const entry of data.IDS ?? []) {
+      const info = entry.downloadInfo;
+      if (!info?.Version) continue;
+      const decodedName = decodeURIComponent(info.Name || 'NVIDIA GeForce WHQL Driver').replace(/\+/g, ' ');
+      const hasNewer = installedNormalized
+        ? compareVersionSegments(info.Version, installedNormalized) > 0
+        : hasNvidiaHardware;
+
+      items.push({
+        id: `nvidia-whql-${info.ID || info.Version}`,
+        deviceName: decodedName,
+        deviceClass: `DISPLAY (WHQL · ${nvQuery.isNotebook ? 'Laptop' : 'Desktop'})`,
+        manufacturer: 'NVIDIA Corporation',
+        driverVersion: installedNormalized || 'Catalog Lookup',
+        driverDate: info.ReleaseDateTime || 'Latest WHQL',
+        infName: 'nv_dispwi.inf (DCH)',
+        status: hasNewer ? 'update-available' : 'up-to-date',
+        latestVersion: info.Version,
+        updateTitle: `${nvQuery.seriesLabel} Official DCH for ${matchedName}`,
+        source: 'nvidia-api',
+        matchedDeviceName: matchedName,
+        downloadUrl: info.DownloadURL,
+        releaseNotesUrl: info.DetailsURL,
+        targetOs: nvQuery.osID === 135 ? 'Windows 11 x64 DCH' : 'Windows 10/11 x64 DCH',
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchAmdRadeonDrivers(
+  env: WinSuiteEnvProbe,
+  parsedQueryHwid: ParsedHardwareId | null,
+  rawQuery: string,
+  hostDevices: HostHardwareDevice[]
+): Promise<HardwareDriverItem[]> {
+  const amdAdapter = (env.gpus ?? []).find((g) => g.vendor === 'amd');
+  const amdPnpDev = hostDevices.find((d) => /1002|amd|radeon/i.test(`${d.hardwareId} ${d.manufacturer} ${d.deviceName}`));
+  const hasAmdHardware = Boolean(amdAdapter || env.gpuVendor === 'amd' || amdPnpDev);
+
+  if (parsedQueryHwid && parsedQueryHwid.vendorId !== '1002') return [];
+  const userRequestedAmd = /\b(amd|radeon|adrenalin|rx\s*\d{3,4})\b/i.test(rawQuery);
+  if (!hasAmdHardware && !(parsedQueryHwid?.vendorId === '1002') && !userRequestedAmd) return [];
+
+  const matchedName = amdAdapter?.name || amdPnpDev?.resolvedDevice || amdPnpDev?.deviceName || 'AMD Radeon Graphics';
+  const catalogQuery = amdPnpDev?.hardwareId || `AMD Radeon ${matchedName} Windows 11`;
+  const msItems = await fetchMicrosoftUpdateCatalogByQuery(catalogQuery, amdPnpDev, 3);
+  if (msItems.length > 0) return msItems;
+
+  return [
+    {
+      id: 'amd-adrenalin-portal',
+      deviceName: `AMD Software: Adrenalin Edition WHQL (${matchedName})`,
+      deviceClass: 'DISPLAY (WHQL)',
+      manufacturer: 'Advanced Micro Devices, Inc.',
+      driverVersion: amdAdapter?.driverVersion || amdPnpDev?.driverVersion || 'Installed',
+      driverDate: 'Latest WHQL',
+      infName: 'u0*.inf (AMD DCH)',
+      status: 'update-available',
+      latestVersion: 'Adrenalin Auto-Detect',
+      updateTitle: `Official AMD Radeon Driver Portal for ${matchedName}`,
+      source: 'ms-catalog',
+      matchedDeviceName: matchedName,
+      downloadUrl: 'https://www.amd.com/en/support/download/drivers.html',
+      releaseNotesUrl: 'https://www.amd.com/en/resources/support-articles/release-notes.html',
+      targetOs: 'Windows 10/11 x64 DCH',
+    },
+  ];
+}
+
+const msCatalogQueryCache = new Map<string, { fetchedAt: number; items: HardwareDriverItem[] }>();
+const MS_CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function fetchMicrosoftUpdateCatalogByQuery(
+  catalogQuery: string,
+  matchedDevice?: HostHardwareDevice,
+  limit = 8
+): Promise<HardwareDriverItem[]> {
+  const cacheKey = `${catalogQuery.toLowerCase()}::${matchedDevice?.driverVersion || ''}::${limit}`;
+  const cached = msCatalogQueryCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < MS_CATALOG_TTL_MS) {
+    return cached.items;
+  }
+
+  try {
+    const resp = await fetchWithTimeout(
+      `https://www.catalog.update.microsoft.com/Search.aspx?q=${encodeURIComponent(catalogQuery)}`,
+      {},
+      6000
+    );
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const parsed = parseMicrosoftUpdateCatalogHtml(html)
+      .filter((item) => !/arm64|server\s+20|x86\b/i.test(`${item.deviceName} ${item.targetOs || ''}`))
+      .slice(0, limit);
+
+    const mapped = parsed.map((item) => {
+      const installedVer = matchedDevice?.driverVersion;
+      const latestVer = item.latestVersion || '';
+      let status: HardwareDriverItem['status'] = item.status;
+      if (installedVer && installedVer !== 'Unknown' && /^\d+\.\d+/.test(latestVer)) {
+        status = compareVersionSegments(latestVer, installedVer) > 0 ? 'update-available' : 'up-to-date';
+      } else if (!matchedDevice) {
+        status = 'unknown';
+      }
+      return {
+        ...item,
+        driverVersion: installedVer || 'Catalog',
+        status,
+        matchedDeviceName: matchedDevice?.resolvedDevice || matchedDevice?.deviceName,
+      };
+    });
+    msCatalogQueryCache.set(cacheKey, { fetchedAt: Date.now(), items: mapped });
+    return mapped;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchMicrosoftUpdateCatalogDrivers(
+  searchQuery: string,
+  parsedQueryHwid: ParsedHardwareId | null,
+  hostDevices: HostHardwareDevice[]
+): Promise<HardwareDriverItem[]> {
+  if (parsedQueryHwid) {
+    const matchingHostDev = hostDevices.find((d) =>
+      d.hardwareIds.some((h) => parseHardwareId(h)?.token === parsedQueryHwid.token)
+    );
+    return fetchMicrosoftUpdateCatalogByQuery(parsedQueryHwid.normalizedHwid, matchingHostDev, 10);
+  }
+
+  const clean = searchQuery.trim();
+  if (clean) {
+    const matchingHostDev = hostDevices.find((d) =>
+      `${d.deviceName} ${d.resolvedDevice || ''} ${d.manufacturer}`.toLowerCase().includes(clean.toLowerCase())
+    );
+    if (matchingHostDev?.hardwareId) {
+      return fetchMicrosoftUpdateCatalogByQuery(matchingHostDev.hardwareId, matchingHostDev, 8);
+    }
+    const isDriverTopic =
+      /(nvidia|amd|radeon|intel|realtek|qualcomm|mediatek|broadcom|display|audio|sound|network|ethernet|wifi|bluetooth|usb|chipset|nvme|storage|driver|logitech|corsair|asus|gigabyte|msi|dell|lenovo|hp)/i.test(
+        clean
+      );
+    if (!isDriverTopic) return [];
+    return fetchMicrosoftUpdateCatalogByQuery(`${clean} Driver Windows 11`, matchingHostDev, 8);
+  }
+
+  // Host-only scan when search query is empty: probe up to 10 real detected hardware devices across key classes (6h cached)
+  const priorityDevices = hostDevices
+    .filter((d) => /^(DISPLAY|NET|BLUETOOTH|MEDIA|SCSIADAPTER|SYSTEM)$/i.test(d.deviceClass))
+    .slice(0, 10);
+  if (priorityDevices.length === 0) {
+    return [];
+  }
+
+  const settled = await Promise.allSettled(
+    priorityDevices.map((dev) => fetchMicrosoftUpdateCatalogByQuery(dev.hardwareId, dev, 3))
+  );
+  const deduped = new Map<string, HardwareDriverItem>();
+  for (const r of settled) {
+    if (r.status !== 'fulfilled') continue;
+    for (const item of r.value) {
+      if (!deduped.has(item.id)) {
+        deduped.set(item.id, item);
+      }
+    }
+  }
+  return Array.from(deduped.values()).slice(0, 20);
+}
+
 export async function scanDriversAndSoftwareUpdates(searchQuery = ''): Promise<DriversUpdatesScanResult> {
   const env = await probeWindowsSuiteEnvironment();
+  const rawQuery = searchQuery.trim();
+  let parsedQueryHwid = parseHardwareId(rawQuery);
   const sourcesUsed: string[] = [];
+  const sourceStatuses: UpdateSourceStatus[] = [];
   let software: SoftwarePackageUpdate[] = [];
   const drivers: HardwareDriverItem[] = [];
+  const detectedHardwareDevices: HostHardwareDevice[] = [];
+  const hostHardwareIds: string[] = [];
 
-  const wingetRunCatalogMatches = await fetchWingetRunPackages(searchQuery.trim() || 'nvidia');
-  if (wingetRunCatalogMatches.length > 0) {
-    sourcesUsed.push('winget.run REST API v2');
+  // Load PCI/USB Device Name database (internal resolver) + probe real host PnP drivers on Windows
+  const [hwidIndexRes, hostWinProbeRes] = await Promise.allSettled([
+    getHardwareIdIndex(),
+    (async () => {
+      if (process.platform !== 'win32') return null;
+      const driverScript = `
+        $ErrorActionPreference = "SilentlyContinue"
+        $pnp = Get-CimInstance Win32_PnPSignedDriver |
+          Where-Object {
+            $_.DeviceName -and $_.HardWareID -and
+            ($_.HardWareID -match 'PCI\\\\|USB\\\\|HDAUDIO\\\\') -and
+            ($_.DeviceClass -in @('DISPLAY','NET','BLUETOOTH','MEDIA','SCSIADAPTER','USB','HIDCLASS','SYSTEM'))
+          } |
+          Sort-Object @{ Expression = {
+            switch ($_.DeviceClass) {
+              'DISPLAY' { 1 }
+              'NET' { 2 }
+              'BLUETOOTH' { 3 }
+              'MEDIA' { 4 }
+              'SCSIADAPTER' { 5 }
+              'USB' { 6 }
+              'HIDCLASS' { 7 }
+              default { 9 }
+            }
+          } }, DeviceName |
+          Select-Object -First 64 DeviceName,DeviceClass,Manufacturer,DriverVersion,DriverDate,InfName,DeviceID,HardWareID
+        $wua = @()
+        try {
+          $sess = New-Object -ComObject Microsoft.Update.Session
+          $searcher = $sess.CreateUpdateSearcher()
+          $res = $searcher.Search("IsInstalled=0 and Type='Driver'")
+          foreach ($u in $res.Updates) {
+            $wua += [PSCustomObject]@{ title = $u.Title; driverModel = $u.DriverModel; driverVerDate = [string]$u.DriverVerDate; manufacturer = $u.DriverManufacturer }
+          }
+        } catch {}
+        [PSCustomObject]@{ pnp = $pnp; wua = $wua } | ConvertTo-Json -Compress -Depth 4
+      `;
+      return runQuickPwsh(driverScript, 18_000);
+    })(),
+  ]);
+
+  const hwidIndex: HardwareIdIndex =
+    hwidIndexRes.status === 'fulfilled'
+      ? hwidIndexRes.value
+      : {
+          pciVendors: new Map(),
+          pciDevices: new Map(),
+          usbVendors: new Map(),
+          usbDevices: new Map(),
+        };
+
+  // Parse real Windows PnP devices first so friendly device name lookups work seamlessly
+  if (
+    process.platform === 'win32' &&
+    hostWinProbeRes.status === 'fulfilled' &&
+    hostWinProbeRes.value?.ok &&
+    hostWinProbeRes.value.stdout
+  ) {
+    sourcesUsed.push('Installed Windows Drivers', 'Windows Update Agent COM');
+    try {
+      const parsed = JSON.parse(hostWinProbeRes.value.stdout) as {
+        pnp?: Array<{
+          DeviceName?: string;
+          DeviceClass?: string;
+          Manufacturer?: string;
+          DriverVersion?: string;
+          DriverDate?: string;
+          InfName?: string;
+          DeviceID?: string;
+          HardWareID?: string[] | string;
+        }>;
+        wua?: Array<{ title?: string; driverModel?: string; manufacturer?: string }>;
+      };
+      const wuaList = Array.isArray(parsed.wua) ? parsed.wua : [];
+      for (const u of wuaList) {
+        drivers.push({
+          id: `wua-${crypto.randomUUID().slice(0, 8)}`,
+          deviceName: u.driverModel || u.title || 'Windows Driver Update',
+          deviceClass: 'WUA Driver',
+          manufacturer: u.manufacturer || 'Microsoft Update',
+          driverVersion: 'Installed',
+          driverDate: new Date().toISOString().slice(0, 10),
+          infName: 'Windows Update',
+          status: 'update-available',
+          latestVersion: 'Available via Windows Update',
+          updateTitle: u.title,
+          matchedDeviceName: u.driverModel || undefined,
+          source: 'wua-com',
+        });
+      }
+      for (const d of parsed.pnp ?? []) {
+        const rawHwids = Array.isArray(d.HardWareID)
+          ? d.HardWareID
+          : typeof d.HardWareID === 'string'
+            ? [d.HardWareID]
+            : d.DeviceID
+              ? [d.DeviceID]
+              : [];
+        const primaryParsed =
+          rawHwids.map((h) => parseHardwareId(h)).find((p) => p !== null) ?? null;
+        const primaryHwid = primaryParsed?.normalizedHwid || rawHwids[0] || d.DeviceID || '';
+        const resolved = primaryParsed ? lookupHardwareIdInIndex(hwidIndex, primaryParsed) : {};
+        const friendlyName = d.DeviceName || resolved.deviceName || 'Hardware Device';
+        const isNvidia = /10de|nvidia/i.test(`${primaryHwid} ${d.Manufacturer || ''} ${friendlyName}`);
+        const cleanDriverVer = isNvidia
+          ? normalizeNvidiaDriverVersion(d.DriverVersion || 'Unknown')
+          : d.DriverVersion || 'Unknown';
+
+        if (primaryHwid && !hostHardwareIds.includes(primaryHwid)) {
+          hostHardwareIds.push(primaryHwid);
+        }
+        if (primaryHwid) {
+          detectedHardwareDevices.push({
+            pnpDeviceId: d.DeviceID || primaryHwid,
+            hardwareId: primaryHwid,
+            hardwareIds: rawHwids.slice(0, 4),
+            deviceName: friendlyName,
+            deviceClass: d.DeviceClass || 'SYSTEM',
+            manufacturer: d.Manufacturer || resolved.vendorName || 'Generic',
+            driverVersion: cleanDriverVer,
+            resolvedVendor: resolved.vendorName,
+            resolvedDevice: resolved.deviceName,
+          });
+        }
+
+        drivers.push({
+          id: `pnp-${crypto.randomUUID().slice(0, 8)}`,
+          deviceName: friendlyName,
+          deviceClass: d.DeviceClass || 'SYSTEM',
+          manufacturer: d.Manufacturer || resolved.vendorName || 'Generic',
+          driverVersion: cleanDriverVer,
+          driverDate: String(d.DriverDate || '').slice(0, 10),
+          infName: d.InfName || 'oem.inf',
+          status: 'up-to-date',
+          source: 'pnp-wmi',
+          matchedDeviceName: friendlyName,
+          updateTitle: resolved.deviceName && resolved.deviceName !== friendlyName ? resolved.deviceName : undefined,
+        });
+      }
+    } catch {
+      // ignore JSON parse error
+    }
+  } else {
+    // Non-Windows sandbox preview: add informational WUA host bridge row
+    drivers.push({
+      id: 'preview-wua',
+      deviceName: 'Windows Host Hardware & Driver Scanner (Standby)',
+      deviceClass: 'Host Bridge',
+      manufacturer: 'Windows 10/11 Host Required',
+      driverVersion: 'Standby (Linux Preview)',
+      driverDate: '—',
+      infName: 'Detects your actual GPUs, Wi-Fi, Audio & Network drivers on Windows PC',
+      status: 'unknown',
+      latestVersion: 'Requires Windows Host',
+      source: 'wua-com',
+    });
   }
+
+  // If user searched by a detected friendly device name (no raw HWID typed), resolve its internal HWID cleanly
+  if (!parsedQueryHwid && rawQuery) {
+    const matchedHostDev = detectedHardwareDevices.find((d) =>
+      `${d.deviceName} ${d.resolvedDevice || ''}`.toLowerCase().includes(rawQuery.toLowerCase())
+    );
+    if (matchedHostDev) {
+      parsedQueryHwid = parseHardwareId(matchedHostDev.hardwareId);
+    }
+  }
+
+  let queriedHardwareMatch: DriversUpdatesScanResult['queriedHardwareMatch'] = null;
+  let softwareSearchTerm = rawQuery || (env.gpuVendor === 'nvidia' ? 'nvidia' : env.gpuVendor === 'amd' ? 'amd' : 'git');
+
+  if (parsedQueryHwid) {
+    const resolved = lookupHardwareIdInIndex(hwidIndex, parsedQueryHwid);
+    queriedHardwareMatch = {
+      rawInput: rawQuery,
+      bus: parsedQueryHwid.bus,
+      vendorId: parsedQueryHwid.vendorId.toUpperCase(),
+      deviceId: parsedQueryHwid.deviceId.toUpperCase(),
+      vendorName: resolved.vendorName,
+      deviceName: resolved.deviceName,
+    };
+    const vendorKeyword = resolved.vendorName?.split(/[\s,]+/)[0];
+    softwareSearchTerm =
+      vendorKeyword && vendorKeyword.length >= 3
+        ? vendorKeyword
+        : parsedQueryHwid.vendorId === '10de'
+          ? 'nvidia'
+          : parsedQueryHwid.vendorId === '8086'
+            ? 'intel'
+            : parsedQueryHwid.vendorId === '1002'
+              ? 'amd'
+              : parsedQueryHwid.vendorId === '10ec'
+                ? 'realtek'
+                : rawQuery;
+  }
+
+  // Run public driver/catalog lookups in parallel strictly matched against host hardware or explicit search
+  const [
+    wingetRunRes,
+    chocoRes,
+    scoopRes,
+    nvidiaApiRes,
+    amdApiRes,
+    intelDsaCatalogRes,
+    msCatalogRes,
+  ] = await Promise.allSettled([
+    fetchWingetRunPackages(softwareSearchTerm),
+    fetchChocolateyPackages(softwareSearchTerm),
+    fetchScoopBucketPackages(softwareSearchTerm),
+    fetchNvidiaWhqlDrivers(env, parsedQueryHwid, rawQuery, detectedHardwareDevices),
+    fetchAmdRadeonDrivers(env, parsedQueryHwid, rawQuery, detectedHardwareDevices),
+    getIntelDsaCatalog(),
+    fetchMicrosoftUpdateCatalogDrivers(rawQuery, parsedQueryHwid, detectedHardwareDevices),
+  ]);
+
+  const wingetRunCatalogMatches =
+    wingetRunRes.status === 'fulfilled' ? wingetRunRes.value : [];
+  const chocoMatches = chocoRes.status === 'fulfilled' ? chocoRes.value : [];
+  const scoopMatches = scoopRes.status === 'fulfilled' ? scoopRes.value : [];
+  const nvidiaDrivers = nvidiaApiRes.status === 'fulfilled' ? nvidiaApiRes.value : [];
+  const amdDrivers = amdApiRes.status === 'fulfilled' ? amdApiRes.value : [];
+  const intelDsaCatalog =
+    intelDsaCatalogRes.status === 'fulfilled' ? intelDsaCatalogRes.value : [];
+  const intelDsaDrivers = matchIntelDsaPackages(intelDsaCatalog, {
+    query: rawQuery,
+    hostHardwareIds,
+    parsedQueryHwid,
+    hostDevices: detectedHardwareDevices,
+  });
+  const msCatalogDrivers = msCatalogRes.status === 'fulfilled' ? msCatalogRes.value : [];
+
+  if (hwidIndex.pciVendors.size > 0 || hwidIndex.usbVendors.size > 0) {
+    sourcesUsed.push('Device Recognition Registry');
+  }
+  if (intelDsaDrivers.length > 0) sourcesUsed.push('Intel DSA Driver Database');
+  if (msCatalogDrivers.length > 0) sourcesUsed.push('Microsoft Update Catalog');
+  if (nvidiaDrivers.length > 0) sourcesUsed.push('NVIDIA GeForce WHQL API');
+  if (amdDrivers.length > 0) sourcesUsed.push('AMD Radeon WHQL Feed');
+  if (wingetRunCatalogMatches.length > 0) sourcesUsed.push('winget.run REST API v2');
+  if (chocoMatches.length > 0) sourcesUsed.push('Chocolatey OData v2');
+  if (scoopMatches.length > 0) sourcesUsed.push('Scoop Main & Extras');
+
+  const totalIdEntries = hwidIndex.pciDevices.size + hwidIndex.usbDevices.size;
+  sourceStatuses.push(
+    {
+      id: 'hwid-registry',
+      label: 'Device Registry DB',
+      kind: 'hwid',
+      ok: totalIdEntries > 0,
+      count: detectedHardwareDevices.length > 0 ? detectedHardwareDevices.length : totalIdEntries,
+      detail:
+        detectedHardwareDevices.length > 0
+          ? `${detectedHardwareDevices.length} host devices matched`
+          : `${totalIdEntries.toLocaleString()} indexed devices`,
+    },
+    {
+      id: 'ms-catalog',
+      label: 'MS Update Catalog',
+      kind: 'driver',
+      ok: true,
+      count: msCatalogDrivers.length,
+      detail: 'Hardware-matched Windows Catalog (6h cache)',
+    },
+    {
+      id: 'intel-dsa',
+      label: 'Intel DSA API',
+      kind: 'driver',
+      ok: intelDsaCatalog.length > 0,
+      count: intelDsaDrivers.length,
+      detail: `${intelDsaCatalog.length} official Intel packages`,
+    },
+    {
+      id: 'nvidia-api',
+      label: 'NVIDIA WHQL API',
+      kind: 'driver',
+      ok: true,
+      count: nvidiaDrivers.length,
+      detail:
+        (env.gpus ?? []).some((g) => g.vendor === 'nvidia') || env.gpuVendor === 'nvidia'
+          ? 'NVIDIA GPU verified (dynamic series)'
+          : 'No NVIDIA GPU on host',
+    },
+    {
+      id: 'amd-api',
+      label: 'AMD Radeon Feed',
+      kind: 'driver',
+      ok: true,
+      count: amdDrivers.length,
+      detail:
+        (env.gpus ?? []).some((g) => g.vendor === 'amd') || env.gpuVendor === 'amd'
+          ? 'AMD Radeon GPU verified'
+          : 'No AMD GPU on host',
+    },
+    {
+      id: 'winget.run',
+      label: 'winget.run v2',
+      kind: 'software',
+      ok: wingetRunCatalogMatches.length > 0,
+      count: wingetRunCatalogMatches.length,
+      detail: 'WinGet community REST index',
+    },
+    {
+      id: 'choco',
+      label: 'Chocolatey OData',
+      kind: 'software',
+      ok: chocoMatches.length > 0,
+      count: chocoMatches.length,
+      detail: 'community.chocolatey.org v2',
+    },
+    {
+      id: 'scoop',
+      label: 'Scoop Buckets',
+      kind: 'software',
+      ok: scoopMatches.length > 0,
+      count: scoopMatches.length,
+      detail: 'ScoopInstaller Main & Extras',
+    }
+  );
+
+  const softwareCatalogMatches: SoftwarePackageUpdate[] = [
+    ...wingetRunCatalogMatches,
+    ...chocoMatches,
+    ...scoopMatches,
+  ];
+
+  // Prioritize hardware-matched vendor updates at top, followed by installed host drivers
+  drivers.unshift(...nvidiaDrivers, ...amdDrivers, ...intelDsaDrivers, ...msCatalogDrivers);
 
   if (process.platform === 'win32') {
     if (env.wingetInstalled) {
@@ -779,10 +2611,10 @@ export async function scanDriversAndSoftwareUpdates(searchQuery = ''): Promise<D
       try {
         const { stdout } = await execFileAsync(
           'winget',
-          ['upgrade', '--include-unknown', '--accept-source-agreements'],
+          ['upgrade', '--include-unknown', '--accept-source-agreements', '--disable-interactivity'],
           { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true, env: buildWindowsAugmentedEnv() }
         );
-        software = parseWingetUpgradeOutput(stdout);
+        software.push(...parseWingetUpgradeOutput(stdout));
       } catch {
         // fallback to list
       }
@@ -793,121 +2625,91 @@ export async function scanDriversAndSoftwareUpdates(searchQuery = ''): Promise<D
             ['list', '--accept-source-agreements'],
             { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true, env: buildWindowsAugmentedEnv() }
           );
-          software = parseWingetListOutput(stdout).slice(0, 60);
+          software.push(...parseWingetListOutput(stdout).slice(0, 50));
         } catch {
           // ignore
         }
       }
     }
 
-    // Query signed PnP drivers + Windows Update Agent COM for Driver updates
-    const driverScript = `
-      $ErrorActionPreference = "SilentlyContinue"
-      $pnp = Get-CimInstance Win32_PnPSignedDriver |
-        Where-Object { $_.DeviceName -and $_.DeviceClass -in @('DISPLAY','NET','MEDIA','USB','SCSIADAPTER','SYSTEM') } |
-        Select-Object -First 24 DeviceName,DeviceClass,Manufacturer,DriverVersion,DriverDate,InfName
-      $wua = @()
+    if (env.chocoInstalled) {
       try {
-        $sess = New-Object -ComObject Microsoft.Update.Session
-        $searcher = $sess.CreateUpdateSearcher()
-        $res = $searcher.Search("IsInstalled=0 and Type='Driver'")
-        foreach ($u in $res.Updates) {
-          $wua += [PSCustomObject]@{ title = $u.Title; driverModel = $u.DriverModel; driverVerDate = [string]$u.DriverVerDate; manufacturer = $u.DriverManufacturer }
-        }
-      } catch {}
-      [PSCustomObject]@{ pnp = $pnp; wua = $wua } | ConvertTo-Json -Compress -Depth 4
-    `;
-    const drvRes = await runQuickPwsh(driverScript, 18_000);
-    if (drvRes.ok && drvRes.stdout) {
-      sourcesUsed.push('Win32_PnPSignedDriver', 'Microsoft.Update.Session COM');
-      try {
-        const parsed = JSON.parse(drvRes.stdout) as {
-          pnp?: Array<{
-            DeviceName?: string;
-            DeviceClass?: string;
-            Manufacturer?: string;
-            DriverVersion?: string;
-            DriverDate?: string;
-            InfName?: string;
-          }>;
-          wua?: Array<{ title?: string; driverModel?: string; manufacturer?: string }>;
-        };
-        const wuaList = Array.isArray(parsed.wua) ? parsed.wua : [];
-        for (const u of wuaList) {
-          drivers.push({
-            id: `wua-${crypto.randomUUID().slice(0, 8)}`,
-            deviceName: u.driverModel || u.title || 'Windows Driver Update',
-            deviceClass: 'WUA Driver',
-            manufacturer: u.manufacturer || 'Microsoft Update',
-            driverVersion: 'Installed',
-            driverDate: new Date().toISOString().slice(0, 10),
-            infName: 'Windows Update',
-            status: 'update-available',
-            latestVersion: 'Available via Windows Update',
-            updateTitle: u.title,
-            source: 'wua-com',
-          });
-        }
-        for (const d of parsed.pnp ?? []) {
-          drivers.push({
-            id: `pnp-${crypto.randomUUID().slice(0, 8)}`,
-            deviceName: d.DeviceName || 'Device',
-            deviceClass: d.DeviceClass || 'SYSTEM',
-            manufacturer: d.Manufacturer || 'Generic',
-            driverVersion: d.DriverVersion || 'Unknown',
-            driverDate: String(d.DriverDate || '').slice(0, 10),
-            infName: d.InfName || 'oem.inf',
-            status: 'up-to-date',
-            source: 'pnp-wmi',
-          });
+        const chocoBin = resolveWindowsBinary('choco');
+        const { stdout } = await execFileAsync(chocoBin, ['outdated', '-r'], {
+          timeout: 15_000,
+          maxBuffer: 512 * 1024,
+          windowsHide: true,
+          env: buildWindowsAugmentedEnv(),
+        });
+        const outdatedChoco = parseChocoOutdatedOutput(stdout);
+        if (outdatedChoco.length > 0) {
+          sourcesUsed.push('Local Choco CLI');
+          software.push(...outdatedChoco);
         }
       } catch {
-        // ignore JSON parse error
+        // ignore choco outdated errors
       }
     }
-  } else {
-    // Non-Windows sandbox preview: return authentic environment note + winget.run catalog
-    drivers.push({
-      id: 'preview-wua',
-      deviceName: 'Windows Update Agent (Microsoft.Update.Session COM) & Win32_PnPSignedDriver',
-      deviceClass: 'Host Bridge',
-      manufacturer: 'Windows 10/11 Host Required',
-      driverVersion: 'Standby (Linux Preview)',
-      driverDate: '—',
-      infName: 'Run on Windows PC',
-      status: 'unknown',
-      latestVersion: 'Requires Windows Host',
-      source: 'wua-com',
-    });
+
+    if (env.scoopInstalled) {
+      const scRes = await runQuickPwsh('scoop status', 15_000);
+      if (scRes.ok && scRes.stdout) {
+        const outdatedScoop = parseScoopStatusOutput(scRes.stdout);
+        if (outdatedScoop.length > 0) {
+          sourcesUsed.push('Local Scoop CLI');
+          software.push(...outdatedScoop);
+        }
+      }
+    }
   }
 
   return {
     env,
     software,
     drivers,
+    detectedHardwareDevices,
+    queriedHardwareMatch,
     wingetRunCatalogMatches,
+    softwareCatalogMatches,
+    sourceStatuses,
     scannedAt: new Date().toISOString(),
-    sourcesUsed: sourcesUsed.length > 0 ? sourcesUsed : ['winget.run REST API v2'],
+    sourcesUsed: sourcesUsed.length > 0 ? sourcesUsed : ['Device Recognition Registry'],
     note:
       process.platform !== 'win32'
-        ? 'Live winget.run catalog queried over HTTPS. Installed WinGet packages and Microsoft.Update.Session COM drivers populate automatically when running MoneyDeck on your Windows 10/11 PC.'
+        ? 'Linux container sandbox active: driver updates are scoped strictly to hardware detected on your Windows host (zero unrelated drivers shown). Search by device or software name above to browse catalogs.'
         : undefined,
   };
 }
 
 export async function runWingetUpgradePackage(
   packageId: string,
-  allowLocalPowerShell: boolean
+  allowLocalPowerShell: boolean,
+  source: 'winget' | 'choco' | 'scoop' = 'winget'
 ): Promise<{ ok: boolean; executedOnHost: boolean; message: string; output: string }> {
-  if (!isValidWingetPackageId(packageId)) {
+  const cleanId = packageId.trim();
+  const isValid =
+    source === 'choco'
+      ? isValidChocoPackageId(cleanId)
+      : source === 'scoop'
+        ? isValidScoopAppName(cleanId)
+        : isValidWingetPackageId(cleanId);
+
+  if (!isValid) {
     return {
       ok: false,
       executedOnHost: false,
-      message: 'Invalid WinGet package ID format.',
+      message: `Invalid ${source} package ID format.`,
       output: '',
     };
   }
-  const cmd = `winget upgrade --id ${packageId} --exact --silent --accept-package-agreements --accept-source-agreements`;
+
+  const cmd =
+    source === 'choco'
+      ? `choco upgrade ${cleanId} -y`
+      : source === 'scoop'
+        ? `scoop update ${cleanId}`
+        : `winget upgrade --id ${cleanId} --exact --silent --accept-package-agreements --accept-source-agreements`;
+
   if (process.platform !== 'win32' || !allowLocalPowerShell) {
     return {
       ok: false,
@@ -916,16 +2718,41 @@ export async function runWingetUpgradePackage(
       output: cmd,
     };
   }
+
   try {
+    if (source === 'choco') {
+      const { stdout, stderr } = await execFileAsync(
+        resolveWindowsBinary('choco'),
+        ['upgrade', cleanId, '-y'],
+        { timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true, env: buildWindowsAugmentedEnv() }
+      );
+      return {
+        ok: true,
+        executedOnHost: true,
+        message: `Updated ${cleanId} via Chocolatey.`,
+        output: `${stdout}\n${stderr}`.trim(),
+      };
+    }
+
+    if (source === 'scoop') {
+      const res = await runQuickPwsh(`scoop update ${cleanId}`, 120_000);
+      return {
+        ok: res.ok,
+        executedOnHost: true,
+        message: res.ok ? `Updated ${cleanId} via Scoop.` : res.stderr || `Scoop update failed for ${cleanId}.`,
+        output: `${res.stdout}\n${res.stderr}`.trim(),
+      };
+    }
+
     const { stdout, stderr } = await execFileAsync(
       'winget',
-      ['upgrade', '--id', packageId, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements'],
+      ['upgrade', '--id', cleanId, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements'],
       { timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true, env: buildWindowsAugmentedEnv() }
     );
     return {
       ok: true,
       executedOnHost: true,
-      message: `Updated ${packageId} via WinGet.`,
+      message: `Updated ${cleanId} via WinGet.`,
       output: `${stdout}\n${stderr}`.trim(),
     };
   } catch (err: unknown) {
@@ -933,7 +2760,7 @@ export async function runWingetUpgradePackage(
     return {
       ok: false,
       executedOnHost: true,
-      message: e.message || `WinGet upgrade failed for ${packageId}.`,
+      message: e.message || `${source} upgrade failed for ${cleanId}.`,
       output: `${e.stdout || ''}\n${e.stderr || ''}`.trim(),
     };
   }
@@ -967,11 +2794,20 @@ function saveRegistryBackupsIndex(logsDir: string, list: RegistryBackupSnapshot[
   fs.writeFileSync(path.join(dir, 'snapshots.json'), JSON.stringify(list.slice(0, 40), null, 2), 'utf8');
 }
 
+const GAMING_REGISTRY_KEYS = [
+  'HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers',
+  'HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm',
+  'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile',
+  'HKCU\\Software\\Microsoft\\GameBar',
+  'HKCU\\System\\GameConfigStore',
+];
+
 export async function createRegistryBackupSnapshot(params: {
   logsDir: string;
   label: string;
   trigger: RegistryBackupSnapshot['trigger'];
   hives?: string[];
+  registryKeys?: string[];
   createRestorePoint?: boolean;
   allowLocalPowerShell: boolean;
 }): Promise<RegistryBackupSnapshot> {
@@ -980,30 +2816,43 @@ export async function createRegistryBackupSnapshot(params: {
 
   const id = `regbak-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
   const hives = normalizeHiveList(params.hives ?? ['HKCU', 'HKLM']);
-  const fileName = `${id}-${hives[0]}.reg`;
+  const fileName = `${id}-restore.ps1`;
   const filePath = path.join(dir, fileName);
   const scriptPreview = buildRegExportScript({
     backupDirWin: dir,
     snapshotId: id,
     hives,
+    registryKeys: params.registryKeys,
     createRestorePoint: Boolean(params.createRestorePoint),
     label: params.label,
   });
+  const rollbackScript = buildRegRollbackScript({
+    backupDirWin: dir,
+    snapshotId: id,
+    label: params.label,
+  });
+
+  // Always persist runnable PowerShell rollback script on disk so restore & download always work
+  fs.writeFileSync(filePath, `${rollbackScript}\n`, 'utf8');
 
   let executedOnHost = false;
-  let sizeBytes = Buffer.byteLength(scriptPreview, 'utf8');
+  let sizeBytes = Buffer.byteLength(rollbackScript, 'utf8');
   let restorePointCreated = false;
 
   if (process.platform === 'win32' && params.allowLocalPowerShell) {
     const res = await runQuickPwsh(scriptPreview, 45_000);
     executedOnHost = res.ok;
-    if (fs.existsSync(filePath)) {
-      sizeBytes = fs.statSync(filePath).size;
+    try {
+      const regFiles = fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith(`${id}-`) && f.endsWith('.reg'));
+      if (regFiles.length > 0) {
+        sizeBytes = regFiles.reduce((acc, f) => acc + fs.statSync(path.join(dir, f)).size, 0);
+      }
+    } catch {
+      // keep fallback size
     }
     restorePointCreated = Boolean(params.createRestorePoint) && res.ok;
-  } else {
-    // Write portable PowerShell rollback manifest alongside index so backup record is real and auditable
-    fs.writeFileSync(path.join(dir, `${id}-script.ps1`), `${scriptPreview}\n`, 'utf8');
   }
 
   const snapshot: RegistryBackupSnapshot = {
@@ -1025,36 +2874,129 @@ export async function createRegistryBackupSnapshot(params: {
   return snapshot;
 }
 
+export function readRegistryBackupRollbackScript(
+  logsDir: string,
+  snapshotId: string
+): { ok: boolean; filename: string; content: string; error?: string } {
+  const cleanId = snapshotId.trim();
+  if (!SAFE_SNAPSHOT_ID_RE.test(cleanId)) {
+    return { ok: false, filename: '', content: '', error: 'Invalid snapshot identifier.' };
+  }
+  const dir = getRegistryBackupsDir(logsDir);
+  const existing = listRegistryBackups(logsDir);
+  const target = existing.find((s) => s.id === cleanId);
+  const psPath = path.join(dir, `${cleanId}-restore.ps1`);
+  if (fs.existsSync(psPath)) {
+    return {
+      ok: true,
+      filename: `${cleanId}-restore.ps1`,
+      content: fs.readFileSync(psPath, 'utf8'),
+    };
+  }
+  const legacyPsPath = path.join(dir, `${cleanId}-script.ps1`);
+  if (fs.existsSync(legacyPsPath)) {
+    return {
+      ok: true,
+      filename: `${cleanId}-restore.ps1`,
+      content: fs.readFileSync(legacyPsPath, 'utf8'),
+    };
+  }
+  if (!target) {
+    return { ok: false, filename: '', content: '', error: 'Registry backup snapshot not found.' };
+  }
+  return {
+    ok: true,
+    filename: `${cleanId}-restore.ps1`,
+    content: buildRegRollbackScript({
+      backupDirWin: dir,
+      snapshotId: cleanId,
+      label: target.label,
+    }),
+  };
+}
+
 export async function restoreRegistryBackupSnapshot(params: {
   logsDir: string;
   snapshotId: string;
   allowLocalPowerShell: boolean;
 }): Promise<{ ok: boolean; executedOnHost: boolean; message: string }> {
-  if (!SAFE_SNAPSHOT_ID_RE.test(params.snapshotId.trim())) {
+  const cleanId = params.snapshotId.trim();
+  if (!SAFE_SNAPSHOT_ID_RE.test(cleanId)) {
     return { ok: false, executedOnHost: false, message: 'Invalid snapshot identifier.' };
   }
+  const dir = getRegistryBackupsDir(params.logsDir);
   const existing = listRegistryBackups(params.logsDir);
-  const target = existing.find((s) => s.id === params.snapshotId);
-  if (!target) {
+  const target = existing.find((s) => s.id === cleanId);
+
+  let diskRegFiles: string[] = [];
+  try {
+    if (fs.existsSync(dir)) {
+      diskRegFiles = fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith(`${cleanId}-`) && f.endsWith('.reg'))
+        .map((f) => path.join(dir, f));
+    }
+  } catch {
+    // ignore
+  }
+  const hasRollbackScript =
+    fs.existsSync(path.join(dir, `${cleanId}-restore.ps1`)) ||
+    fs.existsSync(path.join(dir, `${cleanId}-script.ps1`));
+
+  if (!target && diskRegFiles.length === 0 && !hasRollbackScript) {
     return { ok: false, executedOnHost: false, message: 'Registry snapshot not found.' };
   }
+
+  const label = target?.label || cleanId;
 
   if (process.platform !== 'win32' || !params.allowLocalPowerShell) {
     return {
       ok: true,
       executedOnHost: false,
-      message: `Prepared rollback script for "${target.label}". Execute \`reg import "${target.filePath}"\` on your Windows host.`,
+      message: `Prepared rollback script for "${label}". Execute \`${cleanId}-restore.ps1\` on your Windows host or download it directly.`,
     };
   }
 
-  const importCmd = target.hives
-    .map((h) => `reg.exe import "${path.join(getRegistryBackupsDir(params.logsDir), `${target.id}-${h}.reg`)}"`)
-    .join('; ');
-  const res = await runQuickPwsh(importCmd, 45_000);
+  if (diskRegFiles.length > 0) {
+    const importCmd = [
+      '$ErrorActionPreference = "Continue"',
+      '$imported = 0; $failed = 0; $errs = @()',
+      ...diskRegFiles.map(
+        (f) =>
+          `$out = & reg.exe import "${f.replace(/"/g, '')}" 2>&1; if ($LASTEXITCODE -eq 0) { $imported++ } else { $failed++; $errs += "$out" }`
+      ),
+      `Write-Output "Restored $imported/${diskRegFiles.length} registry export(s) for ${cleanId}."`,
+      'if ($failed -gt 0 -and $imported -eq 0) { Write-Error ($errs -join "; "); exit 1 }',
+    ].join('; ');
+    const res = await runQuickPwsh(importCmd, 45_000);
+    return {
+      ok: res.ok,
+      executedOnHost: true,
+      message: res.ok
+        ? res.stdout || `Restored registry snapshot "${label}" (${diskRegFiles.length} exported key file${diskRegFiles.length === 1 ? '' : 's'}).`
+        : res.stderr || 'Registry import failed (Administrator elevation is required for HKLM keys).',
+    };
+  }
+
+  if (target?.trigger === 'auto-gaming') {
+    const fallbackRevert = getGamingOptimizerCatalog()
+      .filter((g) => g.id !== 'nv-drs-profile')
+      .map((g) => g.revertDefaultScript)
+      .join('\n');
+    const res = await runQuickPwsh(fallbackRevert, 30_000);
+    return {
+      ok: res.ok,
+      executedOnHost: true,
+      message: res.ok
+        ? `Reverted gaming registry settings cleanly for snapshot "${label}".`
+        : res.stderr || 'Gaming rollback encountered an error.',
+    };
+  }
+
   return {
-    ok: res.ok,
-    executedOnHost: true,
-    message: res.ok ? `Restored registry snapshot "${target.label}".` : res.stderr || 'Registry import failed.',
+    ok: false,
+    executedOnHost: false,
+    message: `No .reg export files found on disk for "${label}" (run MoneyDeck elevated to capture full HKLM exports).`,
   };
 }
 
@@ -1182,11 +3124,13 @@ export async function applyWindowsTweak(params: {
     throw new Error(`Unknown Windows tweak ID: ${params.tweakId}`);
   }
 
+  const targetedRegKey = extractRegistryKeyPath(tweak.registryTarget);
   const snapshot = await createRegistryBackupSnapshot({
     logsDir: params.logsDir,
     label: `Pre-${params.action} ${tweak.title}`,
     trigger: 'auto-tweak',
     hives: tweak.registryTarget.startsWith('HKLM') ? ['HKLM'] : ['HKCU'],
+    registryKeys: targetedRegKey ? [targetedRegKey] : undefined,
     createRestorePoint: params.createRestorePoint,
     allowLocalPowerShell: params.allowLocalPowerShell,
   });
@@ -1217,22 +3161,24 @@ export async function applyWindowsTweak(params: {
 export async function getGamingOptimizerOverview(): Promise<GamingOptimizerOverview> {
   const env = await probeWindowsSuiteEnvironment();
   const settings = getGamingOptimizerCatalog();
+  const nvidiaGpu = (env.gpus ?? []).find((g) => g.vendor === 'nvidia');
+  const amdGpu = (env.gpus ?? []).find((g) => g.vendor === 'amd');
   const nvidia: NvidiaTelemetrySnapshot = {
-    available: env.gpuVendor === 'nvidia',
-    name: env.gpuVendor === 'nvidia' ? env.gpuName : 'NVIDIA Adapter Not Detected',
-    driverVersion: env.gpuVendor === 'nvidia' ? env.gpuDriverVersion : 'N/A',
+    available: Boolean(nvidiaGpu || env.gpuVendor === 'nvidia'),
+    name: nvidiaGpu?.name || (env.gpuVendor === 'nvidia' ? env.gpuName : 'NVIDIA Adapter Not Detected'),
+    driverVersion: nvidiaGpu?.driverVersion || (env.gpuVendor === 'nvidia' ? env.gpuDriverVersion : 'N/A'),
     tempC: null,
     utilizationPct: null,
     vramUsedMb: null,
-    vramTotalMb: null,
+    vramTotalMb: nvidiaGpu?.vramMb ?? null,
     powerDrawW: null,
     telemetryServiceDisabled: false,
   };
 
   const amd = {
-    available: env.gpuVendor === 'amd',
-    adapterName: env.gpuVendor === 'amd' ? env.gpuName : 'AMD Radeon Adapter Not Detected',
-    driverVersion: env.gpuVendor === 'amd' ? env.gpuDriverVersion : 'N/A',
+    available: Boolean(amdGpu || env.gpuVendor === 'amd'),
+    adapterName: amdGpu?.name || (env.gpuVendor === 'amd' ? env.gpuName : 'AMD Radeon Adapter Not Detected'),
+    driverVersion: amdGpu?.driverVersion || (env.gpuVendor === 'amd' ? env.gpuDriverVersion : 'N/A'),
     ulpsDisabled: false,
     shaderCacheMode: 'AMD Optimized',
   };
@@ -1240,7 +3186,7 @@ export async function getGamingOptimizerOverview(): Promise<GamingOptimizerOverv
   let activePowerPlan = process.platform === 'win32' ? 'Detecting...' : 'Windows Host Required';
 
   if (process.platform === 'win32') {
-    if (env.gpuVendor === 'nvidia') {
+    if (nvidia.available) {
       try {
         const { stdout } = await execFileAsync(
           resolveWindowsBinary('nvidia-smi'),
@@ -1332,6 +3278,7 @@ export async function applyGamingPresetOrSetting(params: {
     label,
     trigger: 'auto-gaming',
     hives: ['HKLM', 'HKCU'],
+    registryKeys: GAMING_REGISTRY_KEYS,
     createRestorePoint: params.createRestorePoint,
     allowLocalPowerShell: params.allowLocalPowerShell,
   });
@@ -1546,6 +3493,11 @@ export async function applyPcHardeningChanges(params: {
     label: `Pre-Hardening RDP:${params.port}`,
     trigger: 'auto-hardening',
     hives: ['HKLM'],
+    registryKeys: [
+      'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server',
+      'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp',
+      'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient',
+    ],
     createRestorePoint: params.createRestorePoint,
     allowLocalPowerShell: params.allowLocalPowerShell,
   });
@@ -1649,4 +3601,42 @@ export async function cleanRegistryAuditItem(params: {
     message: res.ok ? `Cleaned "${params.title}" (backup: ${snapshot.id}).` : res.stderr || 'Cleanup error.',
   };
 }
+
+export async function backupInstalledWindowsDrivers(params: {
+  logsDir: string;
+  allowLocalPowerShell: boolean;
+}): Promise<{
+  ok: boolean;
+  executedOnHost: boolean;
+  backupDir: string;
+  command: string;
+  message: string;
+}> {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const backupDir = path.resolve(params.logsDir, 'driver-backups', `drivers-${stamp}`);
+  const command = `New-Item -ItemType Directory -Force -Path "${backupDir}" | Out-Null; pnputil.exe /export-driver * "${backupDir}"`;
+
+  if (process.platform !== 'win32' || !params.allowLocalPowerShell) {
+    return {
+      ok: true,
+      executedOnHost: false,
+      backupDir,
+      command,
+      message: `Prepared 1-click driver export command (pnputil /export-driver *) -> ${backupDir}. Run on your Windows PC before updating GPU/NIC drivers.`,
+    };
+  }
+
+  fs.mkdirSync(backupDir, { recursive: true });
+  const res = await runQuickPwsh(command, 90_000);
+  return {
+    ok: res.ok,
+    executedOnHost: true,
+    backupDir,
+    command,
+    message: res.ok
+      ? `Exported all installed 3rd-party Windows drivers to ${backupDir}.`
+      : res.stderr || 'Driver export failed (run MoneyDeck as Administrator).',
+  };
+}
+
 

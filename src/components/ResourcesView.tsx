@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import {
   Activity,
   ArrowUpDown,
+  Bot,
   Cpu,
   Download,
   HardDrive,
@@ -22,11 +23,21 @@ import { usePrivacy } from '../lib/PrivacyContext';
 import { useTelemetryStore } from '../lib/TelemetryContext';
 import { lerpNumberArray, lerpScalar } from '../lib/telemetryMath';
 import { useToast } from '../lib/ToastContext';
-import type { ResourceAlertThresholds, ResourceSnapshot } from '../types/moneydeck';
+import { PanelAiAuditDrawer } from './PanelAiAuditDrawer';
+import type {
+  ApiConnectionConfig,
+  ReasoningPreset,
+  ResourceAlertThresholds,
+  ResourceSnapshot,
+} from '../types/moneydeck';
 
 interface ResourcesViewProps {
   token: string;
   alerts?: ResourceAlertThresholds;
+  connections?: ApiConnectionConfig[];
+  reasoningPreset?: ReasoningPreset;
+  onSendCommandToWorkbench?: (command: string, label?: string) => void;
+  onAuditUpdated?: () => void;
 }
 
 const MAX_HISTORY_POINTS = 45;
@@ -291,7 +302,14 @@ function RadialGauge({ pct, label, sublabel, isDark }: RadialGaugeProps) {
   );
 }
 
-export function ResourcesView({ token, alerts }: ResourcesViewProps) {
+export function ResourcesView({
+  token,
+  alerts,
+  connections = [],
+  reasoningPreset = 'balanced',
+  onSendCommandToWorkbench,
+  onAuditUpdated,
+}: ResourcesViewProps) {
   const isDark = useIsDarkTheme();
   const { mHost, mIp, mPath } = usePrivacy();
   const { pushToast } = useToast();
@@ -313,6 +331,7 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
   const [procSortAsc, setProcSortAsc] = useState(false);
   const [pendingKillProc, setPendingKillProc] = useState<{ pid: number; name: string } | null>(null);
   const [killingPid, setKillingPid] = useState<number | null>(null);
+  const [aiAuditOpen, setAiAuditOpen] = useState(false);
   const [alertHistory, setAlertHistory] = useState<
     Array<{ id: string; timestamp: string; messages: string[] }>
   >([]);
@@ -781,8 +800,30 @@ export function ResourcesView({ token, alerts }: ResourcesViewProps) {
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Export CSV</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setAiAuditOpen(true)}
+            aria-label="Open Advanced AI Audit for Hardware Telemetry"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold tui-pane border border-[#16A34A] dark:border-[#3FB950] bg-[#ECFDF5] dark:bg-[#0F2417] text-[#15803D] dark:text-[#3FB950] hover:bg-[#DCFCE7] dark:hover:bg-[#173624] transition-colors whitespace-nowrap"
+          >
+            <Bot className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>AI Audit ({reasoningPreset.toUpperCase()})</span>
+          </button>
         </div>
       </section>
+
+      <PanelAiAuditDrawer
+        open={aiAuditOpen}
+        onClose={() => setAiAuditOpen(false)}
+        token={token}
+        sectionId="resources"
+        sectionLabel="Hardware Telemetry"
+        connections={connections}
+        defaultReasoningPreset={reasoningPreset}
+        onSendCommandToWorkbench={onSendCommandToWorkbench}
+        onAuditUpdated={onAuditUpdated}
+      />
 
       {error && (
         <div

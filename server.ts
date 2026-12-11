@@ -8,14 +8,30 @@ import { createServer as createViteServer } from 'vite';
 import { evaluateCommandPolicy } from './src/lib/policyEngine.ts';
 import {
   discoverConnectionModels,
+  estimateAiCostUsd,
   generateAiTaskPlan,
+  generatePanelAiAudit,
   invokeAiWithFailover,
   isEnvVarConfigured,
+  planAutonomousToolsWithGemini,
   sanitizeModelList,
   testApiConnection,
   validateConnectionUrl,
   validateEnvVarName,
 } from './src/server/aiRouter.ts';
+import {
+  applyAgentCheckin,
+  applyAgentTaskResult,
+  buildServerInstallerBundleInfo,
+  buildServerInstallerZip,
+  generateAgentToken,
+  isValidServerId,
+  normalizeControllerUrl,
+  queueTaskOnServer,
+  sanitizeServerInput,
+  toManagedServerSummary,
+  verifyAgentBearerToken,
+} from './src/server/fleetManager.ts';
 import {
   DEFAULT_AGENTS,
   DEFAULT_APPS,
@@ -34,6 +50,7 @@ import {
   buildGroundedRagFallbackAnswer,
   buildWorkspaceRagIndex,
   extractTemplateVariables,
+  invokeMcpTool,
   probeMcpServer,
   searchRagChunks,
   searchRagSemanticWithOllama,
@@ -142,6 +159,7 @@ import {
   captureAdbScreenshot,
   connectWirelessAdbDevice,
   disconnectWirelessAdbDevice,
+  discoverAdbMdnsEndpoints,
   getAdbOverview,
   getDeviceLogcatSnapshot,
   installAdbApkFromWorkspace,
@@ -166,6 +184,7 @@ import {
   applyGamingPresetOrSetting,
   applyPcHardeningChanges,
   applyWindowsTweak,
+  backupInstalledWindowsDrivers,
   buildNvidiaProfileInspectorXml,
   cleanRegistryAuditItem,
   createRegistryBackupSnapshot,
@@ -175,6 +194,7 @@ import {
   inspectPcHardeningPosture,
   listRegistryBackups,
   probeWindowsSuiteEnvironment,
+  readRegistryBackupRollbackScript,
   restoreRegistryBackupSnapshot,
   runWingetUpgradePackage,
   scanDriversAndSoftwareUpdates,
@@ -217,9 +237,12 @@ import type {
   FimFileRecord,
   GeminiModelId,
   KnownLanDevice,
+  ManagedServerRecord,
   McpToolServer,
+  PanelAiAuditLens,
   PromptTemplate,
   RagCitedQaResponse,
+  ReasoningPreset,
   RiskTier,
   SavedScript,
   ScheduledJob,
@@ -228,19 +251,14 @@ import type {
   VmProvisionPayload,
   WorkspaceProfile,
 } from './src/types/moneydeck.ts';
+import { ACTIVE_GEMINI_MODEL_IDS } from './src/lib/geminiModels.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? '0.0.0.0';
 const DEFAULT_WORKSPACE_ROOT = path.resolve(process.env.WORKSPACE_ROOT || process.cwd());
 let WORKSPACE_ROOT = DEFAULT_WORKSPACE_ROOT;
 const ALLOW_LOCAL_POWERSHELL = process.env.ALLOW_LOCAL_POWERSHELL === 'true';
-const AVAILABLE_MODELS: GeminiModelId[] = [
-  'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.5-flash-lite',
-];
+const AVAILABLE_MODELS: GeminiModelId[] = [...ACTIVE_GEMINI_MODEL_IDS];
 const ENV_GEMINI_MODEL = (process.env.GEMINI_MODEL ?? '').trim();
 const GEMINI_MODEL: GeminiModelId = AVAILABLE_MODELS.includes(ENV_GEMINI_MODEL as GeminiModelId)
   ? (ENV_GEMINI_MODEL as GeminiModelId)
@@ -275,6 +293,7 @@ interface PersistedState {
   ragFolders: string[];
   ragAutoGround: boolean;
   knownLanDevices: KnownLanDevice[];
+  managedServers: ManagedServerRecord[];
   arenaBenchmarks: ArenaBenchmarkRecord[];
   settings: DeckSettings;
   auditLog: AuditEntry[];
@@ -425,10 +444,32 @@ function loadState(): PersistedState {
           Array.isArray(parsed.jobs) && parsed.jobs.length > 0
             ? parsed.jobs
             : [...DEFAULT_JOBS],
-        connections:
+        connections: (
           existingConnections.length > 0
             ? mergeBuiltIns(existingConnections, DEFAULT_CONNECTIONS)
-            : [...DEFAULT_CONNECTIONS],
+            : [...DEFAULT_CONNECTIONS]
+        ).map((conn) => {
+          if (conn.id !== 'conn-gemini' || conn.provider !== 'gemini') return conn;
+          const hasLegacy = conn.models.some((m) => m.startsWith('gemini-2.5-') || m.startsWith('gemini-2.0-') || m.startsWith('gemini-1.5-'));
+          const missingActive = !conn.models.includes('gemini-4-carbon') || !conn.models.includes('gemini-4-neon');
+          if (!hasLegacy && !missingActive) return conn;
+          const customExtra = conn.models.filter(
+            (m) =>
+              !m.startsWith('gemini-2.5-') &&
+              !m.startsWith('gemini-2.0-') &&
+              !m.startsWith('gemini-1.5-') &&
+              !ACTIVE_GEMINI_MODEL_IDS.includes(m)
+          );
+          const nextModels = [...ACTIVE_GEMINI_MODEL_IDS, ...customExtra];
+          const nextDefault = nextModels.includes(conn.defaultModel)
+            ? conn.defaultModel
+            : 'gemini-4-hydrogen';
+          return {
+            ...conn,
+            models: nextModels,
+            defaultModel: nextDefault,
+          };
+        }),
         pipelines:
           Array.isArray(parsed.pipelines) && parsed.pipelines.length > 0
             ? mergeBuiltIns(parsed.pipelines, DEFAULT_PIPELINES)
@@ -452,6 +493,7 @@ function loadState(): PersistedState {
             : [''],
         ragAutoGround: typeof parsed.ragAutoGround === 'boolean' ? parsed.ragAutoGround : false,
         knownLanDevices: Array.isArray(parsed.knownLanDevices) ? parsed.knownLanDevices.slice(0, 200) : [],
+        managedServers: Array.isArray(parsed.managedServers) ? parsed.managedServers.slice(0, 100) : [],
         arenaBenchmarks: Array.isArray(parsed.arenaBenchmarks) ? parsed.arenaBenchmarks.slice(0, 30) : [],
         settings: sanitizeDeckSettings(parsed.settings, DEFAULT_SETTINGS),
         auditLog: backfillAuditLedgerChain(rawAudit),
@@ -485,6 +527,7 @@ function loadState(): PersistedState {
     ragFolders: [''],
     ragAutoGround: false,
     knownLanDevices: [],
+    managedServers: [],
     arenaBenchmarks: [],
     settings: sanitizeDeckSettings(DEFAULT_SETTINGS, DEFAULT_SETTINGS),
     auditLog: [],
@@ -511,7 +554,30 @@ const aiUsage: AiUsageTelemetry = {
   totalRequests: 0,
   totalLatencyMs: 0,
   totalEstTokens: 0,
+  estimatedCostUsd: 0,
+  localOnlyRequests: 0,
 };
+
+function recordAiTelemetry(params: {
+  latencyMs: number;
+  estTokens: number;
+  connectionName: string;
+  modelUsed: string;
+  provider?: ApiProviderType;
+}): void {
+  aiUsage.totalRequests += 1;
+  aiUsage.totalLatencyMs += params.latencyMs;
+  aiUsage.totalEstTokens += params.estTokens;
+  aiUsage.lastProviderName = params.connectionName;
+  aiUsage.lastModelUsed = params.modelUsed;
+  const prov: ApiProviderType =
+    params.provider ?? (/ollama|lm studio|local/i.test(params.connectionName) ? 'ollama' : 'gemini');
+  if (prov === 'ollama') {
+    aiUsage.localOnlyRequests = (aiUsage.localOnlyRequests ?? 0) + 1;
+  }
+  const incCost = estimateAiCostUsd(params.modelUsed, params.estTokens, prov);
+  aiUsage.estimatedCostUsd = Number(((aiUsage.estimatedCostUsd ?? 0) + incCost).toFixed(6));
+}
 
 function hashPassphrase(passphrase: string, saltHex?: string): { salt: string; hash: string } {
   const salt = saltHex ?? crypto.randomBytes(16).toString('hex');
@@ -694,9 +760,13 @@ function isLoopbackAiConnection(conn: ApiConnectionConfig): boolean {
 }
 
 function hydrateConnection(conn: ApiConnectionConfig): ApiConnectionConfig {
+  const secretConfigured = isEnvVarConfigured(conn.envVarName);
+  const hideGeminiModels =
+    conn.provider === 'gemini' && Boolean(conn.envVarName.trim()) && !secretConfigured;
   return {
     ...conn,
-    secretConfigured: isEnvVarConfigured(conn.envVarName),
+    models: hideGeminiModels ? [] : conn.models,
+    secretConfigured,
   };
 }
 
@@ -987,6 +1057,7 @@ async function startServer() {
   // Protected API routes
   app.get('/api/system/info', requireAuth, (_req, res) => {
     const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
+    const geminiConfigured = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
     res.json({
       platform: os.platform(),
       arch: os.arch(),
@@ -995,9 +1066,9 @@ async function startServer() {
       workspaceRoot: WORKSPACE_ROOT,
       localPowerShellEnabled: ALLOW_LOCAL_POWERSHELL,
       isWindowsHost: process.platform === 'win32',
-      geminiConfigured: Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY'),
-      modelName: GEMINI_MODEL,
-      availableModels: AVAILABLE_MODELS,
+      geminiConfigured,
+      modelName: geminiConfigured ? GEMINI_MODEL : 'Local / Setup Required',
+      availableModels: geminiConfigured ? AVAILABLE_MODELS : [],
     });
   });
 
@@ -2698,10 +2769,23 @@ async function startServer() {
         ? state.connections.find((c) => c.enabled && isLoopbackAiConnection(c))!
         : connection;
 
-    const dlpResult =
+    const preferLocalOnDlp = req.body?.preferLocalOnDlp === true;
+    const preDlpCheck =
       state.security.outboundDlpRedaction && !isLoopbackAiConnection(effectiveConnection)
         ? scrubOutboundTextForDlp(fullContentsRaw)
         : { scrubbedText: fullContentsRaw, redactionCount: 0, categories: [] };
+
+    let routedConnection = effectiveConnection;
+    let routedModel = targetModel;
+    let dlpResult = preDlpCheck;
+    if (preferLocalOnDlp && preDlpCheck.redactionCount > 0 && !isLoopbackAiConnection(effectiveConnection)) {
+      const localFallback = state.connections.find((c) => c.enabled && isLoopbackAiConnection(c));
+      if (localFallback) {
+        routedConnection = localFallback;
+        routedModel = localFallback.defaultModel || localFallback.models[0] || targetModel;
+        dlpResult = { scrubbedText: fullContentsRaw, redactionCount: preDlpCheck.redactionCount, categories: preDlpCheck.categories };
+      }
+    }
 
     const allowedPool = state.security.airGappedAiOnly
       ? state.connections.filter(isLoopbackAiConnection)
@@ -2710,8 +2794,8 @@ async function startServer() {
     try {
       const { reply, connectionUsed, modelUsed, latencyMs, estTokens, failoverTriggered } =
         await invokeAiWithFailover({
-          primaryConnection: effectiveConnection,
-          primaryModel: targetModel,
+          primaryConnection: routedConnection,
+          primaryModel: routedModel,
           allConnections: allowedPool,
           failoverConnectionIds: state.settings.ai.failoverConnectionIds,
           systemInstruction,
@@ -2719,11 +2803,13 @@ async function startServer() {
           reasoningPreset: state.settings.ai.reasoningPreset,
         });
 
-      aiUsage.totalRequests += 1;
-      aiUsage.totalLatencyMs += latencyMs;
-      aiUsage.totalEstTokens += estTokens;
-      aiUsage.lastProviderName = connectionUsed.name;
-      aiUsage.lastModelUsed = modelUsed;
+      recordAiTelemetry({
+        latencyMs,
+        estTokens,
+        connectionName: connectionUsed.name,
+        modelUsed,
+        provider: connectionUsed.provider,
+      });
 
       const proposedCommand = reply.proposedCommand || null;
       const validRiskHints = new Set<RiskTier>(['read-only', 'standard', 'elevated', 'destructive']);
@@ -2774,6 +2860,8 @@ async function startServer() {
         latencyMs,
         estTokens,
         failoverTriggered,
+        dlpRedactionCount: dlpResult.redactionCount,
+        dlpCategories: dlpResult.categories,
         answer: reply.answer,
         proposedCommand,
         commandRationale: reply.commandRationale || null,
@@ -3981,13 +4069,16 @@ async function startServer() {
   app.post('/api/adb/connect', requireAuth, async (req, res) => {
     const hostPort = typeof req.body?.hostPort === 'string' ? req.body.hostPort.trim() : '';
     const pairingCode = typeof req.body?.pairingCode === 'string' ? req.body.pairingCode.trim() : undefined;
+    const pairHostPort = typeof req.body?.pairHostPort === 'string' ? req.body.pairHostPort.trim() : undefined;
     try {
-      const result = await connectWirelessAdbDevice(hostPort, pairingCode);
+      const result = await connectWirelessAdbDevice(hostPort, pairingCode, pairHostPort);
       appendAudit({
         id: `adb-conn-${crypto.randomUUID().slice(0, 8)}`,
         timestamp: new Date().toISOString(),
         actor: 'Android ADB Bridge',
-        command: pairingCode ? `adb pair & connect ${hostPort}` : `adb connect ${hostPort}`,
+        command: pairingCode
+          ? `adb pair ${pairHostPort || hostPort} & connect ${hostPort}`
+          : `adb connect ${hostPort}`,
         riskTier: 'elevated',
         decision: 'executed',
         exitCode: 0,
@@ -3999,6 +4090,15 @@ async function startServer() {
       res.json({ result, overview });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Wireless ADB connection failed.' });
+    }
+  });
+
+  app.get('/api/adb/mdns', requireAuth, async (_req, res) => {
+    try {
+      const endpoints = await discoverAdbMdnsEndpoints();
+      res.json({ endpoints });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'mDNS scan failed.' });
     }
   });
 
@@ -4921,7 +5021,66 @@ async function startServer() {
     }
 
     const agent = state.agents.find((a) => a.id === agentId) ?? state.agents[0];
-    const plannedSequence = buildAutonomousToolSequence(goal);
+    let planningEngine: 'gemini-function-calling' | 'deterministic-fallback' = 'deterministic-fallback';
+    let plannedSequence = buildAutonomousToolSequence(goal);
+
+    const geminiConn = state.connections.find((c) => c.provider === 'gemini' && c.enabled);
+    if (geminiConn && !state.security.airGappedAiOnly) {
+      const fnPlan = await planAutonomousToolsWithGemini({
+        connection: geminiConn,
+        model: agent?.preferredModel || geminiConn.defaultModel || GEMINI_MODEL,
+        agentPrompt: agent?.systemPrompt || 'You are a Windows SysOps specialist.',
+        goal,
+      });
+      if (fnPlan && fnPlan.length > 0) {
+        const mapped = fnPlan
+          .map((d) => {
+            if (d.toolName === 'search_workspace_rag') {
+              return {
+                thought: d.rationale,
+                tool: 'search_workspace_rag' as const,
+                toolInput: d.args.query || goal,
+                riskTier: 'read-only' as const,
+              };
+            }
+            if (d.toolName === 'read_workspace_file') {
+              const rel = (d.args.relativePath || 'package.json').replace(/["'`;|&]/g, '');
+              return {
+                thought: d.rationale,
+                tool: 'run_readonly_powershell' as const,
+                toolInput:
+                  process.platform === 'win32'
+                    ? `Get-Content -LiteralPath "${rel}" -TotalCount 80`
+                    : `head -n 80 "${rel}"`,
+                riskTier: 'read-only' as const,
+              };
+            }
+            if (d.toolName === 'propose_mutating_command' && d.args.command) {
+              return {
+                thought: d.rationale,
+                tool: 'propose_mutating_command' as const,
+                toolInput: d.args.command,
+                riskTier: 'elevated' as const,
+              };
+            }
+            if (d.toolName === 'run_readonly_powershell' && d.args.command) {
+              return {
+                thought: d.rationale,
+                tool: 'run_readonly_powershell' as const,
+                toolInput: d.args.command,
+                riskTier: 'read-only' as const,
+              };
+            }
+            return null;
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+        if (mapped.length > 0) {
+          plannedSequence = mapped;
+          planningEngine = 'gemini-function-calling';
+        }
+      }
+    }
+
     const steps: AutonomousAgentStep[] = [];
     let proposedMutatingCommand: string | null = null;
     let pausedForApproval = false;
@@ -5124,6 +5283,7 @@ async function startServer() {
       agentName: agent?.name || 'Code Architect',
       modelUsed,
       connectionName,
+      planningEngine,
       steps,
       finalReport,
       proposedMutatingCommand,
@@ -5132,7 +5292,7 @@ async function startServer() {
     });
   });
 
-  // [5] Agent Hub: MCP Probe & SSE Multi-Agent Pipeline Streaming
+  // [5] Agent Hub: MCP Probe, Tool Call & SSE Multi-Agent Pipeline Streaming
   app.post('/api/mcp/:id/probe', requireAuth, async (req, res) => {
     const srv = state.mcpServers.find((s) => s.id === req.params.id);
     if (!srv) {
@@ -5146,6 +5306,33 @@ async function startServer() {
     srv.discoveredTools = probe.tools;
     saveState(state);
     res.json({ server: srv, ok: probe.ok, message: probe.message });
+  });
+
+  app.post('/api/mcp/:id/call', requireAuth, async (req, res) => {
+    const srv = state.mcpServers.find((s) => s.id === req.params.id);
+    if (!srv) {
+      res.status(404).json({ error: 'MCP server not found.' });
+      return;
+    }
+    const toolName = typeof req.body?.toolName === 'string' ? req.body.toolName.trim() : '';
+    const args =
+      req.body?.arguments && typeof req.body.arguments === 'object' && !Array.isArray(req.body.arguments)
+        ? (req.body.arguments as Record<string, unknown>)
+        : {};
+    const result = await invokeMcpTool(srv, toolName, args);
+    appendAudit({
+      id: `mcp-call-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'MCP Tool Runner',
+      command: `[MCP ${srv.name}] tools/call ${toolName}`,
+      riskTier: 'elevated',
+      decision: result.ok ? 'executed' : 'blocked',
+      exitCode: result.ok ? 0 : 1,
+      durationMs: result.durationMs,
+      matchedAppName: 'MCP Registry',
+      summary: result.output.slice(0, 140),
+    });
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.post('/api/pipelines/:id/stream', requireAuth, async (req, res) => {
@@ -5681,12 +5868,20 @@ async function startServer() {
 
   app.post('/api/win-suite/updates/upgrade', requireAuth, async (req, res) => {
     const packageId = typeof req.body?.packageId === 'string' ? req.body.packageId.trim() : '';
-    const result = await runWingetUpgradePackage(packageId, ALLOW_LOCAL_POWERSHELL);
+    const rawSource = req.body?.source;
+    const source: 'winget' | 'choco' | 'scoop' =
+      rawSource === 'choco' || rawSource === 'scoop' ? rawSource : 'winget';
+    const result = await runWingetUpgradePackage(packageId, ALLOW_LOCAL_POWERSHELL, source);
     appendAudit({
       id: `wg-upd-${crypto.randomUUID().slice(0, 8)}`,
       timestamp: new Date().toISOString(),
       actor: 'Software & Driver Center',
-      command: `winget upgrade --id ${packageId}`,
+      command:
+        source === 'choco'
+          ? `choco upgrade ${packageId} -y`
+          : source === 'scoop'
+            ? `scoop update ${packageId}`
+            : `winget upgrade --id ${packageId}`,
       riskTier: 'elevated',
       decision: result.ok ? 'approved-and-executed' : 'blocked',
       exitCode: result.ok ? 0 : 1,
@@ -5695,6 +5890,30 @@ async function startServer() {
       summary: result.message.slice(0, 140),
     });
     res.status(result.ok || !result.executedOnHost ? 200 : 400).json(result);
+  });
+
+  app.post('/api/win-suite/drivers/backup', requireAuth, async (_req, res) => {
+    try {
+      const result = await backupInstalledWindowsDrivers({
+        logsDir: LOGS_DIR,
+        allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+      });
+      appendAudit({
+        id: `drv-bak-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        actor: 'Software & Driver Center',
+        command: `pnputil /export-driver * "${result.backupDir}"`,
+        riskTier: 'elevated',
+        decision: result.ok ? 'approved-and-executed' : 'blocked',
+        exitCode: result.ok ? 0 : 1,
+        durationMs: 1,
+        matchedAppName: 'Windows Package & Driver Center',
+        summary: result.message.slice(0, 140),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Driver backup failed.' });
+    }
   });
 
   app.get('/api/win-suite/tweaks', requireAuth, async (_req, res) => {
@@ -5783,6 +6002,40 @@ async function startServer() {
       summary: result.message.slice(0, 140),
     });
     res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/win-suite/registry/backups/:id/restore', requireAuth, async (req, res) => {
+    const snapshotId = typeof req.params.id === 'string' ? req.params.id : '';
+    const result = await restoreRegistryBackupSnapshot({
+      logsDir: LOGS_DIR,
+      snapshotId,
+      allowLocalPowerShell: ALLOW_LOCAL_POWERSHELL,
+    });
+    appendAudit({
+      id: `regres-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Registry Vault',
+      command: `[Reg Restore] ${snapshotId}`,
+      riskTier: 'elevated',
+      decision: result.ok ? 'approved-and-executed' : 'blocked',
+      exitCode: result.ok ? 0 : 1,
+      durationMs: 1,
+      matchedAppName: 'Windows Registry & Tweaker',
+      summary: result.message.slice(0, 140),
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get('/api/win-suite/registry/backups/:id/download', requireAuth, (req, res) => {
+    const snapshotId = typeof req.params.id === 'string' ? req.params.id : '';
+    const fileRes = readRegistryBackupRollbackScript(LOGS_DIR, snapshotId);
+    if (!fileRes.ok) {
+      res.status(404).json({ error: fileRes.error || 'Registry rollback script not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileRes.filename}"`);
+    res.send(fileRes.content);
   });
 
   app.get('/api/win-suite/registry/audit', requireAuth, async (_req, res) => {
@@ -5955,6 +6208,515 @@ async function startServer() {
     } catch {
       res.status(500).json({ error: 'Failed to generate clean install archive.' });
     }
+  });
+
+  // Unified Advanced AI Audit across all 17 MoneyDeck panels
+  app.post('/api/ai/panel-audit', requireAuth, async (req, res) => {
+    const sectionId =
+      typeof req.body?.sectionId === 'string' && req.body.sectionId.trim()
+        ? req.body.sectionId.trim().slice(0, 48)
+        : 'mesh-hud';
+    const sectionLabel =
+      typeof req.body?.sectionLabel === 'string' && req.body.sectionLabel.trim()
+        ? req.body.sectionLabel.trim().slice(0, 80)
+        : sectionId;
+    const rawLens = typeof req.body?.lens === 'string' ? req.body.lens.trim() : 'security';
+    const lens: PanelAiAuditLens = (
+      ['security', 'performance', 'remediation', 'compliance'].includes(rawLens)
+        ? rawLens
+        : 'security'
+    ) as PanelAiAuditLens;
+    const rawDepth = typeof req.body?.reasoningPreset === 'string' ? req.body.reasoningPreset.trim() : '';
+    const stateDepth = state.settings?.ai?.reasoningPreset;
+    const reasoningPreset: ReasoningPreset = (
+      ['fast', 'balanced', 'deep', 'max'].includes(rawDepth)
+        ? rawDepth
+        : ['fast', 'balanced', 'deep', 'max'].includes(stateDepth)
+          ? stateDepth
+          : 'balanced'
+    ) as ReasoningPreset;
+    const focusPrompt =
+      typeof req.body?.focusPrompt === 'string' ? req.body.focusPrompt.trim().slice(0, 1200) : '';
+    const requestedConnectionId =
+      typeof req.body?.connectionId === 'string' ? req.body.connectionId.trim() : '';
+    const requestedModel =
+      typeof req.body?.model === 'string' ? req.body.model.trim().slice(0, 120) : '';
+
+    const connection =
+      state.connections.find((c) => c.id === requestedConnectionId && c.enabled) ??
+      state.connections.find((c) => c.id === 'conn-gemini' && c.enabled) ??
+      state.connections.find((c) => c.enabled) ??
+      state.connections[0];
+
+    if (!connection) {
+      res.status(503).json({
+        error: 'No enabled AI connection available. Enable a provider under AI Model Studio or Host Settings.',
+      });
+      return;
+    }
+
+    const targetModel =
+      requestedModel || connection.defaultModel || connection.models[0] || GEMINI_MODEL;
+
+    // Collect live, real telemetry grounded specifically to the active panel
+    const contextParts: string[] = [];
+    const contextSources: string[] = [];
+    const pushSection = (src: string, lines: string[]) => {
+      contextSources.push(src);
+      contextParts.push(`[${src}]\n${lines.join('\n')}`);
+    };
+
+    try {
+      const resSnap = await getCachedOrFreshResourceSnapshot().catch(() => null);
+      if (resSnap) {
+        pushSection('Host Telemetry', [
+          `Host: ${resSnap.hostname} (${resSnap.platform}/${resSnap.arch}) Uptime=${Math.round(resSnap.uptimeSeconds / 60)}m`,
+          `CPU=${resSnap.cpu.totalPct}% (${resSnap.cpu.model}, ${resSnap.cpu.cores.length} cores) RAM=${resSnap.memory.usedPct}% (${resSnap.memory.usedGb}/${resSnap.memory.totalGb} GB)`,
+          `GPU=${resSnap.gpu.available ? `${resSnap.gpu.name} util=${resSnap.gpu.utilizationPct}% temp=${resSnap.gpu.temperatureC}C` : 'No nvidia-smi telemetry'}`,
+          `Disks: ${resSnap.disks.map((d) => `${d.mount} ${d.usedPct}% (${d.freeGb}GB free)`).join(', ') || 'None'}`,
+          `Top Procs: ${resSnap.topProcesses.slice(0, 5).map((p) => `${p.name}:${p.cpuPct}%/${p.memoryMb}MB`).join(', ')}`,
+        ]);
+      }
+
+      if (sectionId === 'workbench' || sectionId === 'mesh-hud' || sectionId === 'security' || sectionId === 'policies') {
+        const hardening = await inspectPcHardeningPosture().catch(() => null);
+        const auditChain = verifyAuditLedgerChain(state.auditLog);
+        pushSection('Zero-Trust & Guardrails', [
+          `ExecutionMode=${state.executionMode}, 2FA=${Boolean(state.totpSecret)}, AirGappedAI=${state.security.airGappedAiOnly}, DLP=${state.security.outboundDlpRedaction}`,
+          `AuditChain=${auditChain.valid ? 'VALID' : 'BROKEN'} (${state.auditLog.length} events, latest blocked=${state.auditLog.filter((e) => e.decision === 'blocked').length})`,
+          hardening
+            ? `HardeningScore=${hardening.hardeningScore}/100 RDP=${hardening.rdpEnabled} NLA=${hardening.rdpNlaRequired} SMBv1=${hardening.smbv1Enabled} Defender=${hardening.defenderRealtime}`
+            : 'HardeningProbe=unavailable',
+          `RecentAudit: ${state.auditLog.slice(0, 6).map((a) => `${a.decision}:${a.command}`).join(' | ')}`,
+        ]);
+      }
+
+      if (sectionId === 'workspace') {
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+        const fimResult = verifyFimBaseline(WORKSPACE_ROOT, state.fimBaseline, state.fimCapturedAt);
+        const modCount = fimResult.anomalies.filter((a) => a.status === 'modified').length;
+        const delCount = fimResult.anomalies.filter((a) => a.status === 'deleted').length;
+        const addCount = fimResult.anomalies.filter((a) => a.status === 'added').length;
+        pushSection('Workspace & Integrity', [
+          `ActiveWorkspace=${activeWs?.name ?? 'Primary'} (${WORKSPACE_ROOT})`,
+          `FIM Baseline=${fimResult.hasBaseline} Tracked=${fimResult.trackedFilesCount} Modified=${modCount}, Deleted=${delCount}, Added=${addCount}`,
+          `RAG Folders=${state.ragFolders.join(', ') || 'Workspace Root'} (${ragChunksCache.length} chunks indexed)`,
+        ]);
+      }
+
+      if (sectionId === 'scripts') {
+        pushSection('Macros & Watchdogs', [
+          `SavedMacros=${state.scripts.length}, ScheduledJobs=${state.jobs.length} (enabled=${state.jobs.filter((j) => j.enabled).length})`,
+          ...state.jobs.slice(0, 8).map(
+            (j) =>
+              `- Job "${j.name}" cron="${j.cronExpression || `every ${j.intervalMinutes}m`}" enabled=${j.enabled} lastExit=${j.lastExitCode ?? 'never'} lastRun=${j.lastRunAt ?? 'never'}`
+          ),
+        ]);
+      }
+
+      if (sectionId === 'ai-studio' || sectionId === 'agents') {
+        pushSection('AI Providers & Agents', [
+          `Connections (${state.connections.length}): ${state.connections.map((c) => `${c.name}[${c.provider},enabled=${c.enabled},default=${c.defaultModel}]`).join(', ')}`,
+          `FailoverChain=${state.settings.ai.failoverConnectionIds.join(' -> ')} | TotalReqs=${aiUsage.totalRequests} AvgLatency=${aiUsage.totalRequests ? Math.round(aiUsage.totalLatencyMs / aiUsage.totalRequests) : 0}ms`,
+          `Agents (${state.agents.length}): ${state.agents.map((a) => `${a.name}(${a.autonomy},active=${a.active})`).join(', ')}`,
+          `MCP Servers (${state.mcpServers.length}): ${state.mcpServers.map((m) => `${m.name}[enabled=${m.enabled}]`).join(', ')}`,
+          `RecentTraces=${state.traces.slice(0, 5).map((t) => `${t.agentName}:${t.modelUsed}:${t.status}(${t.latencyMs}ms)`).join(' | ')}`,
+        ]);
+      }
+
+      if (sectionId === 'ops') {
+        const [services, ports, docker, git] = await Promise.all([
+          getCachedOrFreshServicesOverview().catch(() => null),
+          getCachedOrFreshListeningPorts().catch(() => null),
+          getCachedOrFreshDockerOverview().catch(() => null),
+          getGitStatus(WORKSPACE_ROOT).catch(() => null),
+        ]);
+        pushSection('Ops Services, Ports & Docker', [
+          `Services=${services?.services?.length ?? 0} | ListeningPorts=${ports?.ports?.slice(0, 12).map((p) => `${p.protocol}:${p.port}(${p.processName})`).join(', ') || 'none'}`,
+          `Docker=${docker?.available ? `${docker.containers.length} containers` : 'unavailable'}`,
+          `GitBranch=${git?.branch ?? 'unknown'} dirtyFiles=${git?.files?.length ?? 0}`,
+        ]);
+      }
+
+      if (sectionId === 'virt') {
+        const [wsl, vm] = await Promise.all([
+          getCachedOrFreshWslOverview().catch(() => null),
+          getCachedOrFreshVmOverview(WORKSPACE_ROOT).catch(() => null),
+        ]);
+        pushSection('WSL2 & Virtualization', [
+          `WSL2 Available=${wsl?.available ?? false} Distros=${wsl?.distros.map((d) => `${d.name}:${d.state}(v${d.version})`).join(', ') || 'none'}`,
+          `VMs=${vm?.vms?.map((v) => `${v.name}:${v.state}(${v.hypervisor})`).join(', ') || 'none'}`,
+        ]);
+      }
+
+      if (sectionId === 'win-updates' || sectionId === 'win-tweaker') {
+        const env = await probeWindowsSuiteEnvironment().catch(() => null);
+        if (env) {
+          pushSection('Windows Hardware & Package Managers', [
+            `OS=${env.osEdition} Build=${env.osBuild} Platform=${env.platform}`,
+            `WinGet=${env.wingetInstalled ? env.wingetVersion : 'No'} Choco=${env.chocoInstalled ? env.chocoVersion : 'No'} Scoop=${env.scoopInstalled ? 'Yes' : 'No'}`,
+            `GPUs=${env.gpus?.map((g) => `${g.name} [v${g.driverVersion}, discrete=${g.isDiscrete}]`).join(' | ') || env.gpuName}`,
+          ]);
+        }
+        const tweaks = getCuratedWindowsTweaksCatalog();
+        pushSection('Tweaker & Backup Coverage', [
+          `CuratedTweaks=${tweaks.length} across ${new Set(tweaks.map((t) => t.category)).size} categories`,
+          `RegistrySnapshots=${listRegistryBackups(LOGS_DIR).length}`,
+        ]);
+      }
+
+      if (sectionId === 'win-registry') {
+        const snaps = listRegistryBackups(LOGS_DIR);
+        const hygiene = await scanRegistryAndCacheHygiene().catch(() => null);
+        pushSection('Registry Vault & Hygiene', [
+          `StoredSnapshots=${snaps.length} latest=${snaps[0]?.label ?? 'none'} (${snaps[0]?.trigger ?? '-'})`,
+          `HygieneCandidates=${hygiene?.findings.length ?? 0} reclaimBytes=${hygiene?.totalReclaimBytes ?? 0}`,
+        ]);
+      }
+
+      if (sectionId === 'win-gaming') {
+        const gaming = await getGamingOptimizerOverview().catch(() => null);
+        const gamingBackups = listRegistryBackups(LOGS_DIR).filter((b) => b.trigger === 'auto-gaming');
+        pushSection('Gaming & GPU Optimizer', [
+          `PowerPlan=${gaming?.activePowerPlan ?? 'unknown'} ActivePreset=${gaming?.activePreset ?? 'custom'}`,
+          `NVIDIA=${gaming?.nvidia.available ? `${gaming.nvidia.name} v${gaming.nvidia.driverVersion} temp=${gaming.nvidia.tempC}C util=${gaming.nvidia.utilizationPct}%` : 'not active'}`,
+          `AMD=${gaming?.amd.available ? `${gaming.amd.adapterName} ulpsDisabled=${gaming.amd.ulpsDisabled}` : 'not detected'}`,
+          `Settings: ${gaming?.settings.map((s) => `${s.id}=${s.currentValue}`).join(', ') || 'none'}`,
+          `PreModeGamingBackups=${gamingBackups.length} (latest: ${gamingBackups[0]?.id ?? 'none'})`,
+        ]);
+      }
+
+      if (sectionId === 'network-radar') {
+        const radar = await getCachedOrFreshNetworkRadar().catch(() => null);
+        const onlineServers = state.managedServers.filter((s) => toManagedServerSummary(s).online).length;
+        pushSection('Wi-Fi, LAN & Server Fleet', [
+          `Subnet=${radar?.subnetPrefix ?? 'unknown'} HostIP=${radar?.localIp ?? 'unknown'} WiFi=${radar?.wifiNetworks.length ?? 0} LAN=${radar?.lanDevices.length ?? 0} Sockets=${radar?.activeConnections.length ?? 0}`,
+          `WiFiWarnings: ${radar?.wifiNetworks.filter((w) => w.securityWarning).map((w) => `${w.ssid}:${w.securityWarning}`).join('; ') || 'none'}`,
+          `LANOpenPorts: ${radar?.lanDevices.slice(0, 8).map((d) => `${d.ipAddress}[${d.openPorts.join(',')}]`).join(' | ') || 'none'}`,
+          `ManagedServers=${state.managedServers.length} (Online=${onlineServers})`,
+          ...state.managedServers.slice(0, 6).map((s) => {
+            const sum = toManagedServerSummary(s);
+            return `- ${sum.name} (${sum.host}, ${sum.os}) online=${sum.online} cpu=${sum.telemetry?.cpuPct ?? '?'}% ram=${sum.telemetry?.ramPct ?? '?'}%`;
+          }),
+        ]);
+      }
+
+      if (sectionId === 'adb') {
+        const adb = await getCachedOrFreshAdbOverview().catch(() => null);
+        pushSection('Android ADB Bridge', [
+          `ADBInstalled=${adb?.adbInstalled ?? false} Devices=${adb?.devices.length ?? 0}`,
+          ...(adb?.devices ?? []).map(
+            (d) => `- ${d.model} (${d.serial}) state=${d.state} android=${d.androidVersion} bat=${d.batteryPct}% transport=${d.transport}`
+          ),
+        ]);
+      }
+
+      if (sectionId === 'audit' || sectionId === 'resources') {
+        pushSection('Host Runtime & Alert Posture', [
+          `AlertThresholds: CPU>=${state.settings.alerts.cpuPct}% RAM>=${state.settings.alerts.ramPct}% GPU>=${state.settings.alerts.gpuTempC}C Disk>=${state.settings.alerts.diskPct}%`,
+          `Auth2FA=${Boolean(state.totpSecret)} IPAllowlist=${state.security.enforceIpAllowlist} AutoLock=${state.settings.autoLockMinutes}m`,
+        ]);
+      }
+    } catch {
+      // Fallback still uses whatever context was collected
+    }
+
+    const rawSnapshot = contextParts.join('\n\n') || `Panel=${sectionId}, Host=${os.hostname()} (${os.platform()})`;
+    const authAi = resolveAuthorizedAiCall(connection, `${rawSnapshot}\n${focusPrompt}`);
+    if (!authAi.ok) {
+      res.status(authAi.status).json({ error: authAi.error });
+      return;
+    }
+
+    try {
+      const report = await generatePanelAiAudit({
+        sectionId,
+        sectionLabel,
+        lens,
+        focusPrompt: focusPrompt || undefined,
+        contextSnapshot: authAi.scrubbedText,
+        contextSources: contextSources.length > 0 ? contextSources : ['Host Runtime'],
+        primaryConnection: authAi.primaryConnection,
+        primaryModel: targetModel,
+        allConnections: authAi.allowedPool,
+        failoverConnectionIds: state.settings.ai.failoverConnectionIds,
+        globalSystemInstructions: state.settings.ai.globalSystemInstructions,
+        reasoningPreset,
+      });
+
+      recordAiTelemetry({
+        latencyMs: report.latencyMs,
+        estTokens: report.estTokens,
+        connectionName: report.connectionName,
+        modelUsed: report.modelUsed,
+      });
+
+      state.traces = appendAgentTrace(state.traces, {
+        id: `trace-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        kind: 'chat',
+        agentName: `Panel Auditor (${sectionId})`,
+        connectionName: report.connectionName,
+        modelUsed: report.modelUsed,
+        promptPreview: `[${lens.toUpperCase()} / ${reasoningPreset.toUpperCase()}] ${focusPrompt || sectionLabel}`.slice(0, 120),
+        ragHits: 0,
+        failoverTriggered: report.failoverTriggered,
+        latencyMs: report.latencyMs,
+        estTokens: report.estTokens,
+        proposedCommand: report.recommendedCommands[0]?.command ?? null,
+        status: 'ok',
+      });
+      appendAudit({
+        id: `aiaudit-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        actor: `AI Panel Auditor (${report.modelUsed})`,
+        command: `[AI Audit] ${sectionId} lens=${lens} depth=${reasoningPreset}`,
+        riskTier: 'read-only',
+        decision: 'executed',
+        exitCode: 0,
+        durationMs: report.latencyMs,
+        matchedAppName: 'AI Telemetry Auditor',
+        summary: `Score ${report.score}/100 (${report.riskLevel}) · ${report.findings.length} findings`,
+      });
+
+      res.json({
+        ...report,
+        dlpRedactionCount: authAi.redactionCount,
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `Panel AI audit failed: ${err.message}`
+            : 'AI provider unreachable (check GEMINI_API_KEY in .env or local Ollama).',
+      });
+    }
+  });
+
+  // ============================================================================
+  // Network Server Fleet Management & Installable Client Agent Endpoints
+  // ============================================================================
+  app.get('/api/fleet/servers', requireAuth, async (req, res) => {
+    const now = Date.now();
+    const radar = await getCachedOrFreshNetworkRadar().catch(() => null);
+    const localIp = radar?.localIp && radar.localIp !== '127.0.0.1' ? radar.localIp : '';
+    const hostHeader = req.get('host') || `127.0.0.1:${PORT}`;
+    const portPart = hostHeader.includes(':') ? hostHeader.split(':').pop() : String(PORT);
+    const suggestedControllerUrl = localIp
+      ? `${req.protocol}://${localIp}:${portPart}`
+      : `${req.protocol}://${hostHeader}`;
+
+    res.json({
+      servers: state.managedServers.map((s) => toManagedServerSummary(s, now)),
+      suggestedControllerUrl,
+    });
+  });
+
+  app.post('/api/fleet/servers', requireAuth, (req, res) => {
+    const clean = sanitizeServerInput({
+      name: req.body?.name,
+      host: req.body?.host,
+      os: req.body?.os,
+      role: req.body?.role,
+      tags: req.body?.tags,
+    });
+    if (!clean.ok) {
+      res.status(400).json({ error: clean.error });
+      return;
+    }
+
+    const record: ManagedServerRecord = {
+      id: `srv-${crypto.randomUUID().slice(0, 8)}`,
+      name: clean.name,
+      host: clean.host,
+      os: clean.os,
+      role: clean.role,
+      tags: clean.tags,
+      agentToken: generateAgentToken(),
+      enrolled: false,
+      lastSeenAt: null,
+      telemetry: null,
+      tasks: [],
+      createdAt: new Date().toISOString(),
+    };
+    state.managedServers.unshift(record);
+    saveState(state);
+    appendAudit({
+      id: `fleet-add-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Network Fleet',
+      command: `[Fleet Enroll] ${record.name} (${record.host}, ${record.os})`,
+      riskTier: 'standard',
+      decision: 'executed',
+      exitCode: 0,
+      durationMs: 1,
+      matchedAppName: 'Network & Firewall',
+      summary: `Registered managed server ${record.id}`,
+    });
+    res.status(201).json({ summary: toManagedServerSummary(record) });
+  });
+
+  app.delete('/api/fleet/servers/:id', requireAuth, (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id : '';
+    const idx = state.managedServers.findIndex((s) => s.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Managed server not found.' });
+      return;
+    }
+    const [removed] = state.managedServers.splice(idx, 1);
+    saveState(state);
+    appendAudit({
+      id: `fleet-del-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Network Fleet',
+      command: `[Fleet Remove] ${removed.name} (${removed.host})`,
+      riskTier: 'standard',
+      decision: 'executed',
+      exitCode: 0,
+      durationMs: 1,
+      matchedAppName: 'Network & Firewall',
+      summary: `Removed managed server ${removed.id}`,
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/fleet/servers/:id/rotate-token', requireAuth, (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id : '';
+    const server = state.managedServers.find((s) => s.id === id);
+    if (!server) {
+      res.status(404).json({ error: 'Managed server not found.' });
+      return;
+    }
+    server.agentToken = generateAgentToken();
+    saveState(state);
+    res.json({ summary: toManagedServerSummary(server) });
+  });
+
+  app.get('/api/fleet/servers/:id/installer', requireAuth, (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id : '';
+    const server = state.managedServers.find((s) => s.id === id);
+    if (!server) {
+      res.status(404).json({ error: 'Managed server not found.' });
+      return;
+    }
+    const fallbackOrigin = `${req.protocol}://${req.get('host') || `127.0.0.1:${PORT}`}`;
+    const requestedUrl =
+      typeof req.query.controllerUrl === 'string' ? req.query.controllerUrl : fallbackOrigin;
+    const controllerUrl = normalizeControllerUrl(requestedUrl, fallbackOrigin);
+
+    if (req.query.format === 'zip') {
+      const zip = buildServerInstallerZip(server, controllerUrl);
+      const slug = server.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || server.id;
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="moneydeck-agent-${slug}.zip"`);
+      res.setHeader('Content-Length', String(zip.length));
+      res.send(zip);
+      return;
+    }
+
+    res.json(buildServerInstallerBundleInfo(server, controllerUrl));
+  });
+
+  app.post('/api/fleet/servers/:id/tasks', requireAuth, (req, res) => {
+    const id = typeof req.params.id === 'string' ? req.params.id : '';
+    const server = state.managedServers.find((s) => s.id === id);
+    if (!server) {
+      res.status(404).json({ error: 'Managed server not found.' });
+      return;
+    }
+    const command = typeof req.body?.command === 'string' ? req.body.command.trim() : '';
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : undefined;
+    if (!command || command.length > 2000) {
+      res.status(400).json({ error: 'Command must be between 1 and 2000 characters.' });
+      return;
+    }
+
+    const evaluation = evaluateCommandPolicy(
+      command,
+      state.executionMode,
+      state.apps,
+      state.settings
+    );
+    if (evaluation.decision === 'block') {
+      res.status(403).json({
+        error: `Blocked by command guardrail: ${evaluation.reasons.join('; ') || 'Disallowed command'}`,
+      });
+      return;
+    }
+
+    const task = queueTaskOnServer(server, command, label);
+    saveState(state);
+    appendAudit({
+      id: `fleet-tsk-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actor: 'Network Fleet',
+      command: `[Remote ${server.name}] ${command}`,
+      riskTier: evaluation.riskTier,
+      decision: 'executed',
+      exitCode: 0,
+      durationMs: 1,
+      matchedAppName: 'Network & Firewall',
+      summary: `Queued task ${task.id} (${task.label}) for ${server.name}`,
+    });
+    res.status(201).json({ task, summary: toManagedServerSummary(server) });
+  });
+
+  // Remote Agent Callback Endpoints (Authenticated via Server ID + Timing-Safe Agent Bearer Token)
+  app.post('/api/fleet/agent/checkin', (req, res) => {
+    const agentIdRaw = req.header('x-moneydeck-agent-id') ?? req.body?.serverId ?? '';
+    const agentId = typeof agentIdRaw === 'string' ? agentIdRaw.trim() : '';
+    if (!isValidServerId(agentId)) {
+      res.status(400).json({ error: 'Invalid or missing X-MoneyDeck-Agent-Id header.' });
+      return;
+    }
+    const server = state.managedServers.find((s) => s.id === agentId);
+    if (!server || !verifyAgentBearerToken(server.agentToken, req.headers.authorization)) {
+      res.status(401).json({ error: 'Agent authentication failed.' });
+      return;
+    }
+    const tasks = applyAgentCheckin(server, req.body?.telemetry);
+    saveState(state);
+    res.json({
+      ok: true,
+      serverId: server.id,
+      tasks: tasks.map((t) => ({ id: t.id, command: t.command, label: t.label })),
+    });
+  });
+
+  app.post('/api/fleet/agent/task-result', (req, res) => {
+    const agentIdRaw = req.header('x-moneydeck-agent-id') ?? req.body?.serverId ?? '';
+    const agentId = typeof agentIdRaw === 'string' ? agentIdRaw.trim() : '';
+    if (!isValidServerId(agentId)) {
+      res.status(400).json({ error: 'Invalid or missing X-MoneyDeck-Agent-Id header.' });
+      return;
+    }
+    const server = state.managedServers.find((s) => s.id === agentId);
+    if (!server || !verifyAgentBearerToken(server.agentToken, req.headers.authorization)) {
+      res.status(401).json({ error: 'Agent authentication failed.' });
+      return;
+    }
+    const taskId = typeof req.body?.taskId === 'string' ? req.body.taskId.trim() : '';
+    if (!taskId) {
+      res.status(400).json({ error: 'taskId is required.' });
+      return;
+    }
+    const updated = applyAgentTaskResult(server, {
+      taskId,
+      exitCode: req.body?.exitCode,
+      stdout: req.body?.stdout,
+      stderr: req.body?.stderr,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found on this server.' });
+      return;
+    }
+    saveState(state);
+    res.json({ ok: true, status: updated.status });
+  });
+
+  // Always return clean JSON 404 for unknown /api routes instead of falling through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   // Vite dev middleware or production static build

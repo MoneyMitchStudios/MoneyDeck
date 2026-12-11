@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="p3-amber" x1="12" y1="6" x2="52" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB347" />
+      <stop offset="100%" stop-color="#FF7A00" />
+    </linearGradient>
+  </defs>
+  <!-- Tactical Zero-Trust Shield -->
+  <path
+    d="M32 5L54 13V30C54 43.5 44.5 53.5 32 59C19.5 53.5 10 43.5 10 30V13L32 5Z"
+    fill="#0A0D0F"
+    stroke="url(#p3-amber)"
+    stroke-width="3"
+    stroke-linejoin="miter"
+  />
+  <path
+    d="M32 10L49 16.5V30C49 40.8 41.6 48.8 32 53.5C22.4 48.8 15 40.8 15 30V16.5L32 10Z"
+    stroke="#2C1F12"
+    stroke-width="1.5"
+  />
+  <!-- M-Bridge keystone -->
+  <path
+    d="M20 34V21H25.5L32 28.5L38.5 21H44V34H39V27L32 34.5L25 27V34H20Z"
+    fill="#F5E7D6"
+  />
+  <!-- PowerShell command prompt >_ -->
+  <path d="M23 39L28 42.5L23 46" stroke="#FF8A00" stroke-width="2.75" stroke-linecap="square" stroke-linejoin="miter" />
+  <line x1="31" y1="46" x2="40" y2="46" stroke="#3FB950" stroke-width="2.75" stroke-linecap="square" />
+</svg>

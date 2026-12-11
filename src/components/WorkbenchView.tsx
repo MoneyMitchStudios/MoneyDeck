@@ -23,6 +23,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { formatGeminiModelLabel, isConnectionVisibleInPickers } from '../lib/geminiModels';
 import { evaluateCommandPolicy } from '../lib/policyEngine';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useToast } from '../lib/ToastContext';
@@ -339,7 +340,7 @@ export function WorkbenchView({
     activeAgents.find((a) => a.id === selectedAgentId) ?? activeAgents[0] ?? agents[0];
 
   const enabledConnections = useMemo(
-    () => connections.filter((c) => c.enabled && c.models.length > 0),
+    () => connections.filter(isConnectionVisibleInPickers),
     [connections]
   );
 
@@ -1337,13 +1338,13 @@ export function WorkbenchView({
                     <optgroup key={conn.id} label={conn.name}>
                       {conn.models.map((modelId) => (
                         <option key={`${conn.id}::${modelId}`} value={`${conn.id}::${modelId}`}>
-                          {modelId}
+                          {conn.provider === 'gemini' ? formatGeminiModelLabel(modelId) : modelId}
                         </option>
                       ))}
                     </optgroup>
                   ))
                 ) : (
-                  <option value="conn-gemini::gemini-4-hydrogen">gemini-4-hydrogen</option>
+                  <option value="">No active AI provider (configure setup or enable Ollama)</option>
                 )}
               </select>
 

@@ -13,7 +13,7 @@ import type {
 import { DEFAULT_SETTINGS } from './defaults.ts';
 
 const VALID_AUTOLOCK = new Set<AutoLockMinutes>([0, 5, 15, 60]);
-const VALID_PRESETS = new Set<ReasoningPreset>(['fast', 'balanced', 'deep']);
+const VALID_PRESETS = new Set<ReasoningPreset>(['fast', 'balanced', 'deep', 'max']);
 const VALID_FONT_SIZES = new Set<11 | 12 | 13 | 14>([11, 12, 13, 14]);
 
 function sanitizeRuleList(raw: unknown): string[] {

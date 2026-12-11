@@ -20,18 +20,48 @@ const OUI_VENDOR_MAP: Array<{ prefix: string; vendor: string; type: LanDeviceInf
   { prefix: '00:1a:11', vendor: 'Google Pixel / Nest', type: 'android' },
   { prefix: '3c:5a:b4', vendor: 'Google Inc.', type: 'android' },
   { prefix: 'f0:d7:aa', vendor: 'Samsung Electronics', type: 'android' },
+  { prefix: 'bc:14:85', vendor: 'Samsung Electronics', type: 'android' },
+  { prefix: '64:cc:2e', vendor: 'Xiaomi Communications', type: 'android' },
+  { prefix: '28:6c:07', vendor: 'Xiaomi Communications', type: 'android' },
+  { prefix: 'c0:ee:fb', vendor: 'OnePlus Technology', type: 'android' },
   { prefix: 'dc:a6:32', vendor: 'Raspberry Pi Trading', type: 'iot' },
   { prefix: 'b8:27:eb', vendor: 'Raspberry Pi Foundation', type: 'iot' },
+  { prefix: 'e4:5f:01', vendor: 'Raspberry Pi Trading', type: 'iot' },
+  { prefix: '24:0a:c4', vendor: 'Espressif (ESP32/IoT)', type: 'iot' },
+  { prefix: '30:ae:a4', vendor: 'Espressif (ESP32/IoT)', type: 'iot' },
+  { prefix: '00:17:88', vendor: 'Philips Hue (Signify)', type: 'iot' },
+  { prefix: 'b8:e9:37', vendor: 'Sonos, Inc.', type: 'iot' },
   { prefix: '00:11:32', vendor: 'Synology Incorporated', type: 'server-nas' },
   { prefix: '24:5e:be', vendor: 'QNAP Systems', type: 'server-nas' },
   { prefix: '00:15:5d', vendor: 'Microsoft Hyper-V', type: 'server-nas' },
   { prefix: '08:00:27', vendor: 'Oracle VirtualBox', type: 'server-nas' },
+  { prefix: '00:0c:29', vendor: 'VMware Virtual NIC', type: 'server-nas' },
+  { prefix: '00:50:56', vendor: 'VMware ESXi / Workstation', type: 'server-nas' },
+  { prefix: '52:54:00', vendor: 'QEMU / KVM / Proxmox', type: 'server-nas' },
+  { prefix: 'bc:24:11', vendor: 'Proxmox Server Solutions', type: 'server-nas' },
   { prefix: '74:83:c2', vendor: 'Ubiquiti UniFi', type: 'router' },
+  { prefix: 'fc:ec:da', vendor: 'Ubiquiti Networks', type: 'router' },
   { prefix: '50:c7:bf', vendor: 'TP-Link Technologies', type: 'router' },
+  { prefix: 'b0:be:76', vendor: 'TP-Link Corporation', type: 'router' },
   { prefix: '04:d4:c4', vendor: 'ASUSTek Computer', type: 'router' },
+  { prefix: 'c4:ad:34', vendor: 'MikroTik RouterBOARD', type: 'router' },
+  { prefix: '48:8f:5a', vendor: 'MikroTik', type: 'router' },
+  { prefix: 'a0:40:a0', vendor: 'NETGEAR', type: 'router' },
+  { prefix: '00:1b:2f', vendor: 'NETGEAR', type: 'router' },
+  { prefix: '00:1e:13', vendor: 'Cisco Systems', type: 'router' },
   { prefix: 'a4:83:e7', vendor: 'Apple, Inc.', type: 'workstation' },
   { prefix: '3c:22:fb', vendor: 'Apple, Inc.', type: 'workstation' },
+  { prefix: 'f0:18:98', vendor: 'Apple, Inc.', type: 'workstation' },
   { prefix: '8c:85:90', vendor: 'Intel Corporate', type: 'workstation' },
+  { prefix: 'd8:bb:c1', vendor: 'Micro-Star INTL (MSI)', type: 'workstation' },
+  { prefix: '18:c0:4d', vendor: 'GIGA-BYTE Technology', type: 'workstation' },
+  { prefix: '00:e0:4c', vendor: 'Realtek Semiconductor', type: 'workstation' },
+  { prefix: '54:bf:64', vendor: 'Dell Inc.', type: 'workstation' },
+  { prefix: '3c:52:82', vendor: 'Hewlett Packard', type: 'workstation' },
+  { prefix: '98:fa:9b', vendor: 'Lenovo', type: 'workstation' },
+  { prefix: '00:d9:d1', vendor: 'Sony PlayStation', type: 'iot' },
+  { prefix: '98:b6:e9', vendor: 'Nintendo Co., Ltd.', type: 'iot' },
+  { prefix: 'dc:a9:04', vendor: 'Apple / Workstation', type: 'workstation' },
 ];
 
 export function validateIpv4Address(ip: string): boolean {
@@ -68,36 +98,45 @@ export function parseWindowsNetshWlanOutput(raw: string): WifiNetworkInfo[] {
     const encMatch = block.match(
       /(?:Encryption|Szyfrowanie|Verschl[^\s:]{0,2}sselung|Chiffrement|Cifrado)\s*:\s*([^\r\n]+)/i
     );
-    const bssidMatch = block.match(/BSSID\s+\d+\s*:\s*([0-9a-fA-F:]{17})/i);
-    const signalMatch =
-      block.match(/(?:Signal|Sygna[^\s:]{0,2}|Se[^\s:]{0,2}al)\s*:\s*(\d+)%/i) ?? block.match(/:\s*(\d+)%/);
-    const channelMatch = block.match(/(?:Channel|Kana[^\s:]{0,2}|Canal)\s*:\s*(\d+)/i);
 
-    const signalPct = signalMatch ? Math.min(100, Math.max(0, Number(signalMatch[1]))) : 0;
-    const rssiDbm = Math.round(signalPct / 2 - 100);
-    const channel = channelMatch ? Number(channelMatch[1]) : 0;
-    const band: WifiNetworkInfo['band'] =
-      channel > 177 ? '6 GHz' : channel > 14 ? '5 GHz' : '2.4 GHz';
     const authentication = authMatch ? authMatch[1].trim() : 'Unknown';
     const encryption = encMatch ? encMatch[1].trim() : 'Unknown';
     const isOpen =
       /\b(open|none|otwarte|otwarta|brak|offen|ouvert|abierta)\b/i.test(authentication) ||
       /^(none|brak|keine|aucun|ninguno)$/i.test(encryption);
 
-    networks.push({
-      ssid,
-      bssid: bssidMatch ? bssidMatch[1].toUpperCase() : '00:00:00:00:00:00',
-      signalPct,
-      rssiDbm,
-      channel,
-      band,
-      authentication,
-      encryption,
-      isConnected: false,
-      securityWarning: isOpen
-        ? 'Unencrypted Open AP detected nearby — vulnerable to packet sniffing & Evil Twin MITM.'
-        : undefined,
-    });
+    // Split per-BSSID subsections so mesh / multi-band APs (2.4 / 5 / 6 GHz) all appear
+    const bssidSections = block.split(/(?=BSSID\s+\d+\s*:)/i).filter((s) => /^BSSID\s+\d+\s*:/i.test(s.trim()));
+    const sectionsToParse = bssidSections.length > 0 ? bssidSections : [block];
+
+    for (const section of sectionsToParse) {
+      const bssidMatch = section.match(/BSSID\s+\d+\s*:\s*([0-9a-fA-F:]{17})/i);
+      const signalMatch =
+        section.match(/(?:Signal|Sygna[^\s:]{0,2}|Se[^\s:]{0,2}al)\s*:\s*(\d+)%/i) ??
+        section.match(/:\s*(\d+)%/);
+      const channelMatch = section.match(/(?:Channel|Kana[^\s:]{0,2}|Canal)\s*:\s*(\d+)/i);
+
+      const signalPct = signalMatch ? Math.min(100, Math.max(0, Number(signalMatch[1]))) : 0;
+      const rssiDbm = Math.round(signalPct / 2 - 100);
+      const channel = channelMatch ? Number(channelMatch[1]) : 0;
+      const band: WifiNetworkInfo['band'] =
+        channel > 177 ? '6 GHz' : channel > 14 ? '5 GHz' : '2.4 GHz';
+
+      networks.push({
+        ssid,
+        bssid: bssidMatch ? bssidMatch[1].toUpperCase() : '00:00:00:00:00:00',
+        signalPct,
+        rssiDbm,
+        channel,
+        band,
+        authentication,
+        encryption,
+        isConnected: false,
+        securityWarning: isOpen
+          ? 'Unencrypted Open AP detected nearby — vulnerable to packet sniffing & Evil Twin MITM.'
+          : undefined,
+      });
+    }
   }
 
   return networks;
@@ -272,26 +311,61 @@ function parseProcNetTcpConnections(content: string): ActiveSocketConnection[] {
   return conns;
 }
 
-function detectLocalSubnet(): { localIp: string; subnetPrefix: string; wifiInterface: string } {
-  const ifaces = os.networkInterfaces();
+const VIRTUAL_ADAPTER_RE =
+  /\b(vethernet|wsl|hyper-v|docker|virtualbox|vbox|vmware|vmnet|tailscale|wireguard|zerotier|npcap|loopback|nordlynx|hamachi|bluetooth|teredo)\b/i;
+
+export function selectBestLocalSubnet(
+  ifaces: Record<string, Array<{ family: string | number; internal: boolean; address: string }> | undefined>
+): { localIp: string; subnetPrefix: string; wifiInterface: string } {
+  const candidates: Array<{
+    score: number;
+    localIp: string;
+    subnetPrefix: string;
+    wifiInterface: string;
+  }> = [];
+
   for (const [name, entries] of Object.entries(ifaces)) {
     if (!entries) continue;
     for (const entry of entries) {
-      if (entry.family === 'IPv4' && !entry.internal) {
-        const parts = entry.address.split('.');
-        return {
-          localIp: entry.address,
-          subnetPrefix: `${parts[0]}.${parts[1]}.${parts[2]}.0/24`,
-          wifiInterface: name,
-        };
-      }
+      const isIpv4 = entry.family === 'IPv4' || entry.family === 4;
+      if (!isIpv4 || entry.internal) continue;
+      if (entry.address.startsWith('169.254.')) continue; // APIPA link-local
+
+      const parts = entry.address.split('.');
+      let score = 50;
+      if (VIRTUAL_ADAPTER_RE.test(name)) score -= 40;
+      if (/^(wi-fi|wifi|wlan|ethernet|en\d+|eth\d+|wlp|enp)/i.test(name)) score += 30;
+      if (entry.address.startsWith('192.168.') || entry.address.startsWith('10.')) score += 15;
+      if (entry.address.startsWith('172.')) score += 5;
+
+      candidates.push({
+        score,
+        localIp: entry.address,
+        subnetPrefix: `${parts[0]}.${parts[1]}.${parts[2]}.0/24`,
+        wifiInterface: name,
+      });
     }
   }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.score - a.score);
+    const best = candidates[0];
+    return {
+      localIp: best.localIp,
+      subnetPrefix: best.subnetPrefix,
+      wifiInterface: best.wifiInterface,
+    };
+  }
+
   return {
     localIp: '127.0.0.1',
     subnetPrefix: '127.0.0.0/8',
     wifiInterface: 'Loopback',
   };
+}
+
+function detectLocalSubnet(): { localIp: string; subnetPrefix: string; wifiInterface: string } {
+  return selectBestLocalSubnet(os.networkInterfaces());
 }
 
 async function listLiveActiveConnections(): Promise<ActiveSocketConnection[]> {
@@ -554,6 +628,24 @@ export async function sendWakeOnLanPacket(mac: string): Promise<{ ok: boolean; m
   });
 }
 
+export function parsePingReachability(
+  stdout: string,
+  fallbackLatencyMs: number
+): { reachable: boolean; latencyMs: number } {
+  const text = stdout || '';
+  const hasTtl = /\bTTL=\d+/i.test(text);
+  const unreachableHint =
+    /destination host unreachable|request timed out|host docelowy jest nieosi|uplyn|upłyn|100%\s*(?:loss|straty|packet loss)/i.test(
+      text
+    );
+  const reachable = hasTtl && !unreachableHint;
+  const timeMatch = text.match(/(?:time|czas|zeit)[=<]\s*([\d.]+)\s*ms/i);
+  const latencyMs = timeMatch
+    ? Math.max(1, Math.round(Number(timeMatch[1])))
+    : Math.max(1, fallbackLatencyMs);
+  return { reachable, latencyMs };
+}
+
 export async function pingLanHost(ipAddress: string): Promise<{
   ipAddress: string;
   reachable: boolean;
@@ -569,9 +661,8 @@ export async function pingLanHost(ipAddress: string): Promise<{
         ? ['-n', '1', '-w', '1200', ipAddress.trim()]
         : ['-c', '1', '-W', '1', ipAddress.trim()];
     const { stdout } = await execFileAsync('ping', args, { timeout: 2500, windowsHide: true });
-    const timeMatch = stdout.match(/(?:time|czas|zeit)[=<]\s*([\d.]+)\s*ms/i);
-    const latencyMs = timeMatch ? Math.max(1, Math.round(Number(timeMatch[1]))) : Math.max(1, Date.now() - started);
-    return { ipAddress: ipAddress.trim(), reachable: true, latencyMs };
+    const parsed = parsePingReachability(stdout, Date.now() - started);
+    return { ipAddress: ipAddress.trim(), reachable: parsed.reachable, latencyMs: parsed.latencyMs };
   } catch {
     return { ipAddress: ipAddress.trim(), reachable: false, latencyMs: Math.max(1, Date.now() - started) };
   }

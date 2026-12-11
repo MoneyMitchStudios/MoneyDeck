@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowUpRight, Plus, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { formatGeminiModelLabel } from '../lib/geminiModels';
 import { usePrivacy } from '../lib/PrivacyContext';
 import type { AgentConfig, ApiConnectionConfig, AppPermission } from '../types/moneydeck';
 
@@ -253,15 +254,17 @@ export function AgentsView({
                   className="w-full tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B] px-2.5 py-1.5 text-xs"
                 >
                   <option value="">Use active Workbench model</option>
-                  {connections.map((conn) => (
-                    <optgroup key={conn.id} label={conn.name}>
-                      {conn.models.map((m) => (
-                        <option key={`${conn.id}::${m}`} value={`${conn.id}::${m}`}>
-                          {m}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
+                  {connections
+                    .filter((conn) => conn.models.length > 0)
+                    .map((conn) => (
+                      <optgroup key={conn.id} label={conn.name}>
+                        {conn.models.map((m) => (
+                          <option key={`${conn.id}::${m}`} value={`${conn.id}::${m}`}>
+                            {conn.provider === 'gemini' ? formatGeminiModelLabel(m) : m}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
                 </select>
               </div>
             </div>
@@ -430,15 +433,17 @@ export function AgentsView({
                     className="max-w-[180px] tui-pane border border-[#CBD2D9] dark:border-[#263038] bg-[#F8FAFC] dark:bg-[#07090B] px-2 py-1.5 text-[11px] font-medium text-[#111820] dark:text-[#E6EDF3]"
                   >
                     <option value="">Default Model</option>
-                    {connections.map((conn) => (
-                      <optgroup key={conn.id} label={conn.name}>
-                        {conn.models.map((m) => (
-                          <option key={`${conn.id}::${m}`} value={`${conn.id}::${m}`}>
-                            {m}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
+                    {connections
+                      .filter((conn) => conn.models.length > 0)
+                      .map((conn) => (
+                        <optgroup key={conn.id} label={conn.name}>
+                          {conn.models.map((m) => (
+                            <option key={`${conn.id}::${m}`} value={`${conn.id}::${m}`}>
+                              {conn.provider === 'gemini' ? formatGeminiModelLabel(m) : m}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
                   </select>
 
                   <label htmlFor={`autonomy-${agent.id}`} className="sr-only">

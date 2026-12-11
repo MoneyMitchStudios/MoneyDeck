@@ -3,19 +3,25 @@ import {
   Activity,
   ArrowRight,
   Cpu,
+  DatabaseBackup,
   Eye,
   EyeOff,
+  Gamepad2,
+  HardDriveDownload,
   Lock,
   Moon,
   Radio,
   Shield,
+  ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Sun,
   Terminal,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { usePrivacy } from '../lib/PrivacyContext';
+import { MoneyDeckLogo } from './MoneyDeckLogo';
 import type { AuthStatus } from '../types/moneydeck';
 
 interface VaultGateProps {
@@ -28,45 +34,59 @@ interface VaultGateProps {
 const CAPABILITIES = [
   {
     index: '01',
-    title: 'Money 3D Command Deck & Live Resources',
+    title: 'Movable 3D Command Deck & Telemetry',
     detail:
-      'Real-time CPU per-core load, RAM allocation, GPU/VRAM, disk volumes, and active OS processes visualized in an interactive 3D topology.',
+      'Interactive 3D galaxy mesh with draggable callout boxes & HUD cards, per-core CPU/RAM/GPU sensors, OS processes, and fleet orbits.',
     icon: Activity,
   },
   {
     index: '02',
-    title: 'Wi-Fi Radar & LAN Discovery',
+    title: 'Hardware-Matched Multi-GPU Drivers & Apps',
     detail:
-      'Live sweeping Wi-Fi spectrum radar with calibrated dBm range rings, ARP neighbor discovery, and active TCP socket attribution.',
-    icon: Radio,
+      'Detects integrated Intel + discrete NVIDIA/AMD GPUs and installed drivers across NVIDIA WHQL, Intel DSA, MS Catalog, WinGet, Choco & Scoop.',
+    icon: HardDriveDownload,
   },
   {
     index: '03',
-    title: 'PowerShell 7, WSL2 & Multi-AI Copilot',
+    title: 'Windows 10/11 Tweaker & Registry Vault',
     detail:
-      'Multi-line script workbench with policy guardrails and failover routing across Gemini, local Ollama, OpenAI, and Anthropic.',
-    icon: Terminal,
+      'Curated privacy, debloat, and service tweaks protected by automatic .reg backups, System Restore Points, .ps1 export & 1-click undo.',
+    icon: SlidersHorizontal,
   },
   {
     index: '04',
-    title: 'Private Mode Privacy Shield',
+    title: 'Gaming Optimizer & Pre-Mode Rollback Vault',
     detail:
-      'One-click header toggle that redacts IPv4/IPv6 addresses, MAC/BSSIDs, Wi-Fi SSIDs, hostnames, serials, and local paths across every view.',
-    icon: EyeOff,
+      'Competitive FPS vs. Visuals presets with automatic pre-change Registry backups, instant 1-Click Restore, .nip profiles & AMD ULPS tuning.',
+    icon: Gamepad2,
   },
   {
     index: '05',
-    title: 'Android ADB & Hyper-V VM Fleet',
+    title: 'Multi-Panel AI Audits (XHIGH) & PowerShell 7',
     detail:
-      'USB/Wi-Fi ADB bridge, AI Logcat diagnostics, APK manager, WSL2 distributions, and Hyper-V/VirtualBox lifecycle controls.',
-    icon: Smartphone,
+      'Launch structured Security, Performance, Remediation & Compliance AI audits on every panel across Gemini, Ollama, OpenAI, and Anthropic.',
+    icon: Terminal,
   },
   {
     index: '06',
-    title: 'Zero-Trust Vault & IIS HTTPS',
+    title: 'Network Server Fleet, Client Agent & Radar',
     detail:
-      'Loopback-only 127.0.0.1 binding behind Microsoft IIS TLS, scrypt + TOTP 2FA, SHA-256 hash-chained audit ledger, and emergency Panic lock.',
-    icon: Shield,
+      'Enroll LAN/remote servers with downloadable Windows/Linux Client Agent ZIPs, live heartbeats, remote commands, Wi-Fi radar & ADB bridge.',
+    icon: Smartphone,
+  },
+  {
+    index: '07',
+    title: 'PC & RDP Hardening + Zero-Trust Defense',
+    detail:
+      'RDP port & NLA lock, Defender ASR rules, SMBv1/LLMNR shutdown, scrypt + 2FA auth, and SHA-256 hash-chained audit ledger.',
+    icon: ShieldAlert,
+  },
+  {
+    index: '08',
+    title: 'Private Mode Shield & IIS HTTPS TLS',
+    detail:
+      'Strict loopback 127.0.0.1 binding behind Microsoft IIS HTTPS with instant redaction of IPs, MACs, SSIDs, serials & paths.',
+    icon: DatabaseBackup,
   },
 ];
 
@@ -145,9 +165,7 @@ export function VaultGate({
       {/* Top Bar */}
       <header className="max-w-6xl w-full mx-auto flex flex-wrap items-center justify-between gap-4 border-b border-[#CBD5E1] dark:border-[#2C1F12] pb-3.5">
         <div className="flex items-center gap-3">
-          <span className="w-7 h-7 flex items-center justify-center border border-[#0284C7] dark:border-[#FF8A00] bg-[#E0F2FE] dark:bg-[#FF8A00]/15 text-[#0284C7] dark:text-[#FF8A00] font-display font-bold text-xs">
-            ◈
-          </span>
+          <MoneyDeckLogo className="w-8 h-8 shrink-0" />
           <div>
             <span className="block font-display text-sm font-bold tracking-wider uppercase text-[#0F172A] dark:text-[#F5E7D6]">
               MONEYDECK
@@ -205,32 +223,32 @@ export function VaultGate({
       </header>
 
       {/* Main Split Workspace */}
-      <main className="max-w-6xl w-full mx-auto my-auto py-8 lg:py-10 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
+      <main className="max-w-6xl w-full mx-auto my-auto py-6 lg:py-8 grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-9 items-center">
         {/* Left 7 Cols: Modern Feature Showcase */}
-        <section className="lg:col-span-7 space-y-6">
-          <div className="space-y-3">
+        <section className="lg:col-span-7 space-y-5">
+          <div className="space-y-2.5">
             <p className="text-xs font-semibold uppercase tracking-widest text-[#0284C7] dark:text-[#FF8A00]">
-              Secured Local Workstation Suite
+              Secured Local Workstation &amp; Windows System Suite
             </p>
-            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#0F172A] dark:text-[#F5E7D6] leading-snug text-balance">
-              Command your Windows PC, AI agents, live Wi-Fi radar, and system telemetry from one encrypted local vault.
+            <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-[#0F172A] dark:text-[#F5E7D6] leading-snug text-balance">
+              Command your Windows PC, multi-source updaters, gaming tuner, AI agents &amp; RDP security from one encrypted local vault.
             </h1>
-            <p className="text-xs sm:text-sm text-[#475569] dark:text-[#9E8264] max-w-2xl leading-relaxed">
-              MoneyDeck binds strictly to loopback <span className="font-semibold text-[#0F172A] dark:text-[#F5E7D6] tabular-nums">{mIp('127.0.0.1')}</span> behind Microsoft IIS TLS with zero cloud telemetry, real OS process sensors, and instant Private Mode redaction.
+            <p className="text-xs sm:text-[13px] text-[#475569] dark:text-[#9E8264] max-w-2xl leading-relaxed">
+              MoneyDeck binds strictly to loopback <span className="font-semibold text-[#0F172A] dark:text-[#F5E7D6] tabular-nums">{mIp('127.0.0.1')}</span> behind Microsoft IIS TLS—combining real OS telemetry, WinGet/Choco/Scoop/MS Catalog updates, reversible Registry tweaks, and Zero-Trust PC hardening.
             </p>
           </div>
 
-          {/* 6-Capability Architectural Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-5 border-t border-[#CBD5E1] dark:border-[#2C1F12]">
+          {/* 8-Capability Architectural Grid */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-4 border-t border-[#CBD5E1] dark:border-[#2C1F12]">
             {CAPABILITIES.map((cap) => {
               const Icon = cap.icon;
               return (
                 <div
                   key={cap.index}
-                  className="bg-white/90 dark:bg-[#0E0D0B] border border-[#CBD5E1] dark:border-[#2C1F12] tui-pane p-3.5 space-y-1.5"
+                  className="bg-white/90 dark:bg-[#0E0D0B] border border-[#CBD5E1] dark:border-[#2C1F12] tui-pane p-3 space-y-1"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#0F172A] dark:text-[#F5E7D6] flex items-center gap-2">
+                    <span className="text-[11px] font-bold text-[#0F172A] dark:text-[#F5E7D6] flex items-center gap-1.5">
                       <span className="text-[11px] font-mono text-[#0284C7] dark:text-[#FF8A00] tabular-nums">
                         {cap.index}.
                       </span>
@@ -241,7 +259,7 @@ export function VaultGate({
                       aria-hidden="true"
                     />
                   </div>
-                  <p className="text-[11px] text-[#475569] dark:text-[#9E8264] leading-relaxed">
+                  <p className="text-[11px] text-[#475569] dark:text-[#9E8264] leading-snug">
                     {cap.detail}
                   </p>
                 </div>

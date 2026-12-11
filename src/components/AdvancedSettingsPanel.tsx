@@ -359,10 +359,11 @@ export function AdvancedSettingsPanel({
             </div>
             {aiUsage && (
               <span className="text-[11px] text-[#475569] dark:text-[#8B98A5] tabular-nums">
-                Session: {aiUsage.totalRequests} reqs · ~{aiUsage.totalEstTokens.toLocaleString()} tokens ·{' '}
+                Session: {aiUsage.totalRequests} reqs · ~{aiUsage.totalEstTokens.toLocaleString()} tok ·{' '}
                 {aiUsage.totalRequests > 0
                   ? `${Math.round(aiUsage.totalLatencyMs / aiUsage.totalRequests)} ms avg`
-                  : '0 ms avg'}
+                  : '0 ms avg'}{' '}
+                · Est ${(aiUsage.estimatedCostUsd ?? 0).toFixed(4)}
               </span>
             )}
           </div>
@@ -373,12 +374,13 @@ export function AdvancedSettingsPanel({
                 <span className="block text-[11px] font-semibold text-[#111820] dark:text-[#E6EDF3]">
                   Reasoning Depth Preset
                 </span>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {(
                     [
                       { id: 'fast', label: 'Fast', sub: 'Low thinking' },
                       { id: 'balanced', label: 'Balanced', sub: 'Medium depth' },
                       { id: 'deep', label: 'Deep', sub: 'High reasoning' },
+                      { id: 'max', label: 'Max (XHIGH)', sub: 'Gemini 4 deep audit' },
                     ] as Array<{ id: ReasoningPreset; label: string; sub: string }>
                   ).map((opt) => {
                     const active = draft.ai.reasoningPreset === opt.id;

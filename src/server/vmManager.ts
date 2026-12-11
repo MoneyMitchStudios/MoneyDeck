@@ -135,13 +135,17 @@ export async function listWslDistros(): Promise<WslOverview> {
       encoding: 'buffer' as unknown as BufferEncoding,
     });
     const distros = parseWslListVerbose(stdout as unknown as Buffer);
+    const winUser = (process.env.USERNAME || '').toUpperCase();
+    const isSystemSession = winUser === 'SYSTEM' || winUser.endsWith('$');
     return {
       available: true,
       platform: process.platform,
       distros,
       note:
         distros.length === 0
-          ? 'WSL2 is installed but no Linux distributions were found. Run `wsl --install -d Ubuntu` to install one.'
+          ? isSystemSession
+            ? 'MoneyDeck is running under Windows LocalSystem (Session 0), where per-user WSL2 distros are hidden. Configure NSSM ObjectName to your Windows user account or launch via start-moneydeck.ps1 to manage your WSL2 distros.'
+            : 'WSL2 is installed but no Linux distributions were found. Run `wsl --install -d Ubuntu` to install one.'
           : undefined,
     };
   } catch {
@@ -333,6 +337,8 @@ export async function listLocalVms(workspaceRoot = 'X:\\MD-Workspace'): Promise<
     // VirtualBox not installed
   }
 
+  const winUser = (process.env.USERNAME || '').toUpperCase();
+  const isSystemSession = winUser === 'SYSTEM' || winUser.endsWith('$');
   return {
     platform: process.platform,
     detectedHypervisors,
@@ -342,7 +348,9 @@ export async function listLocalVms(workspaceRoot = 'X:\\MD-Workspace'): Promise<
     note:
       detectedHypervisors.length === 0
         ? 'No Hyper-V or VirtualBox hypervisor detected (or Hyper-V vmms service is not installed/running yet — use the 1-Click Hyper-V Auto-Installer above).'
-        : undefined,
+        : isSystemSession && detectedHypervisors.includes('virtualbox') && vms.filter((v) => v.hypervisor === 'virtualbox').length === 0
+          ? 'Running under Windows LocalSystem (Session 0): VirtualBox VMs belong to your user profile. Configure NSSM ObjectName to your Windows user account to see per-user VirtualBox VMs.'
+          : undefined,
   };
 }
 
@@ -679,7 +687,7 @@ export function buildVmProvisionScript(
   const cpu = Math.round(payload.cpuCount);
   const memMb = Math.round(payload.memoryMb);
   const diskGb = Math.round(payload.diskGb);
-  const switchName = payload.switchName?.trim() || 'Default Switch';
+  const switchName = payload.switchName?.trim() || '';
   const isoPath = payload.isoPath?.trim() || '';
   const baseDir = `${workspaceRoot.replace(/\/+$/, '')}\\VMs\\${vmName}`;
 
@@ -692,8 +700,11 @@ export function buildVmProvisionScript(
       `$VmName = "${vmName}"`,
       `$VmDir = "${baseDir}"`,
       '$VhdxPath = Join-Path $VmDir "$VmName.vhdx"',
+      switchName
+        ? `$SwitchName = "${switchName}"`
+        : '$SwitchName = (Get-VMSwitch | Select-Object -First 1).Name',
       'New-Item -ItemType Directory -Force -Path $VmDir | Out-Null',
-      `New-VM -Name $VmName -MemoryStartupBytes (${memMb}MB) -Generation 2 -NewVHDPath $VhdxPath -NewVHDSizeBytes (${diskGb}GB) -SwitchName "${switchName}"`,
+      `if ($SwitchName) { New-VM -Name $VmName -MemoryStartupBytes (${memMb}MB) -Generation 2 -NewVHDPath $VhdxPath -NewVHDSizeBytes (${diskGb}GB) -SwitchName $SwitchName } else { New-VM -Name $VmName -MemoryStartupBytes (${memMb}MB) -Generation 2 -NewVHDPath $VhdxPath -NewVHDSizeBytes (${diskGb}GB) }`,
       `Set-VMProcessor -VMName $VmName -Count ${cpu}`,
       `Set-VMFirmware -VMName $VmName -EnableSecureBoot On -SecureBootTemplate "${secureBootTemplate}"`,
     ];
@@ -778,7 +789,8 @@ export async function provisionLocalVm(
           : 'MicrosoftUEFICertificateAuthority';
       const psCmd = [
         '$ErrorActionPreference = "Stop"',
-        'New-VM -Name $env:MD_VM_NAME -MemoryStartupBytes ([int64]$env:MD_VM_MEM_BYTES) -Generation 2 -NewVHDPath $env:MD_VM_VHD_PATH -NewVHDSizeBytes ([int64]$env:MD_VM_DISK_BYTES) -SwitchName $env:MD_VM_SWITCH | Out-Null',
+        '$sw = if ($env:MD_VM_SWITCH) { $env:MD_VM_SWITCH } else { (Get-VMSwitch | Select-Object -First 1).Name }',
+        'if ($sw) { New-VM -Name $env:MD_VM_NAME -MemoryStartupBytes ([int64]$env:MD_VM_MEM_BYTES) -Generation 2 -NewVHDPath $env:MD_VM_VHD_PATH -NewVHDSizeBytes ([int64]$env:MD_VM_DISK_BYTES) -SwitchName $sw | Out-Null } else { New-VM -Name $env:MD_VM_NAME -MemoryStartupBytes ([int64]$env:MD_VM_MEM_BYTES) -Generation 2 -NewVHDPath $env:MD_VM_VHD_PATH -NewVHDSizeBytes ([int64]$env:MD_VM_DISK_BYTES) | Out-Null }',
         'Set-VMProcessor -VMName $env:MD_VM_NAME -Count ([int]$env:MD_VM_CPU)',
         'Set-VMFirmware -VMName $env:MD_VM_NAME -EnableSecureBoot On -SecureBootTemplate $env:MD_VM_SB_TPL',
         'if ($env:MD_VM_ISO) { Add-VMDvdDrive -VMName $env:MD_VM_NAME -Path $env:MD_VM_ISO | Out-Null }',
@@ -798,7 +810,7 @@ export async function provisionLocalVm(
             MD_VM_MEM_BYTES: String(payload.memoryMb * 1024 * 1024),
             MD_VM_DISK_BYTES: String(payload.diskGb * 1024 * 1024 * 1024),
             MD_VM_VHD_PATH: vhdxPath,
-            MD_VM_SWITCH: payload.switchName?.trim() || 'Default Switch',
+            MD_VM_SWITCH: payload.switchName?.trim() || '',
             MD_VM_CPU: String(payload.cpuCount),
             MD_VM_SB_TPL: secureBootTemplate,
             MD_VM_ISO: payload.isoPath?.trim() || '',

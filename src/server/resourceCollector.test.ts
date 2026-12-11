@@ -6,7 +6,30 @@ import {
   parseDfPosixOutput,
   parseLinuxProcNetDev,
   parseNvidiaSmiCsv,
+  selectPreferredWin32VideoController,
 } from './resourceCollector';
+
+test('selectPreferredWin32VideoController ranks discrete NVIDIA/AMD GPUs over integrated Intel and skips Basic Render', () => {
+  const adapters = [
+    { Name: 'Microsoft Basic Display Adapter', DriverVersion: '10.0.19041' },
+    { Name: 'Intel(R) UHD Graphics 770', DriverVersion: '31.0.101.5333' },
+    { Name: 'NVIDIA GeForce RTX 4080', DriverVersion: '32.0.15.6636' },
+  ];
+  const preferred = selectPreferredWin32VideoController(adapters);
+  assert.ok(preferred);
+  assert.equal(preferred.Name, 'NVIDIA GeForce RTX 4080');
+
+  const amdHybrid = [
+    { Name: 'Intel(R) Iris(R) Xe Graphics', DriverVersion: '31.0.101.5186' },
+    { Name: 'AMD Radeon RX 7800 XT', DriverVersion: '24.8.1' },
+  ];
+  assert.equal(selectPreferredWin32VideoController(amdHybrid)?.Name, 'AMD Radeon RX 7800 XT');
+
+  assert.equal(
+    selectPreferredWin32VideoController([{ Name: 'Microsoft Remote Display Adapter', DriverVersion: '1.0' }]),
+    null
+  );
+});
 
 test('calculateCpuUsageFromTicks computes accurate per-core and total percentages', () => {
   const prev = [

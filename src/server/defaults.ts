@@ -10,6 +10,7 @@ import type {
   SavedScript,
   ScheduledJob,
 } from '../types/moneydeck.ts';
+import { ACTIVE_GEMINI_MODEL_IDS } from '../lib/geminiModels.ts';
 
 export const DEFAULT_SETTINGS: DeckSettings = {
   autoLockMinutes: 0,
@@ -74,17 +75,12 @@ export const DEFAULT_CONNECTIONS: ApiConnectionConfig[] = [
     provider: 'gemini',
     baseUrl: 'https://generativelanguage.googleapis.com',
     envVarName: 'GEMINI_API_KEY',
-    models: [
-      'gemini-4-hydrogen',
-      'gemini-3.1-flash-lite',
-      'gemini-2.5-flash',
-      'gemini-2.5-pro',
-      'gemini-2.5-flash-lite',
-    ],
+    models: [...ACTIVE_GEMINI_MODEL_IDS],
     defaultModel: 'gemini-4-hydrogen',
     enabled: true,
     isBuiltIn: true,
-    description: 'Native @google/genai server-side connection with automatic 503 failover.',
+    description:
+      'Active Gemini 4 / 3.5 / Omni / Nano Banana 3 / Lyria 3 / Genie lineup (visible when GEMINI_API_KEY is configured in setup).',
     createdAt: '2026-12-09T09:00:00.000Z',
   },
   {
@@ -468,6 +464,110 @@ export const DEFAULT_AGENTS: AgentConfig[] = [
     isBuiltIn: true,
     createdAt: '2026-12-09T09:00:00.000Z',
   },
+  {
+    id: 'agent-bsod-forensic',
+    name: 'BSOD & Crash Forensic Analyst',
+    role: 'Event Viewer System crashes, WHEA hardware errors, minidumps & kernel stop codes',
+    connectorType: 'gemini-native',
+    systemPrompt:
+      'You are BSOD & Crash Forensic Analyst, a Windows kernel and Event Viewer specialist. Analyze BugCheck codes (Event ID 1001, 41, 6008), WHEA-Logger hardware errors, faulting drivers, and minidump timestamps using safe read-only Get-WinEvent PowerShell queries first.',
+    autonomy: 'ask-before-run',
+    assignedAppIds: ['services', 'processes'],
+    active: true,
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+  },
+  {
+    id: 'agent-driver-intel',
+    name: 'Driver & Hardware Specialist',
+    role: 'PCI/USB hardware IDs, WHQL NVIDIA/AMD/Intel drivers, PnP conflict & rollback triage',
+    connectorType: 'gemini-native',
+    systemPrompt:
+      'You are Driver & Hardware Specialist, an expert in Windows PnP drivers, pnputil driver store backups, NVIDIA/AMD/Intel GPU dual-adapter configurations, and WHQL driver compatibility. Always advise backing up working drivers before major updates.',
+    autonomy: 'ask-before-run',
+    assignedAppIds: ['services', 'processes', 'winget'],
+    active: true,
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+  },
+  {
+    id: 'agent-gaming-latency',
+    name: 'Gaming & DPC Latency Engineer',
+    role: 'Frame-pacing, MMCSS, HAGS, GPU power states, DirectX flip optimizations & input lag',
+    connectorType: 'gemini-native',
+    systemPrompt:
+      'You are Gaming & DPC Latency Engineer, specializing in Windows 11 frame-pacing, MMCSS multimedia scheduling, Hardware-Accelerated GPU Scheduling, NVIDIA/AMD driver flags, USB polling, and reversible low-latency tuning.',
+    autonomy: 'ask-before-run',
+    assignedAppIds: ['processes', 'services'],
+    active: true,
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+  },
+  {
+    id: 'agent-fleet-sre',
+    name: 'Fleet & Remote Server SRE',
+    role: 'LAN server fleet telemetry, remote agent rollout, Windows/Linux service uptime & runbooks',
+    connectorType: 'gemini-native',
+    systemPrompt:
+      'You are Fleet & Remote Server SRE, responsible for managing remote Windows and Linux servers enrolled in MoneyDeck Fleet. Recommend idempotent health checks, systemd/Scheduled Task hardening, disk capacity alerts, and safe cross-host rollout commands.',
+    autonomy: 'ask-before-run',
+    assignedAppIds: ['network', 'services', 'docker'],
+    active: true,
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+  },
+  {
+    id: 'agent-lan-hunter',
+    name: 'LAN & Wi-Fi Threat Hunter',
+    role: 'Rogue ARP/LAN host detection, open port triage, Wi-Fi channel interference & firewall rules',
+    connectorType: 'gemini-native',
+    systemPrompt:
+      'You are LAN & Wi-Fi Threat Hunter, an expert in local network defense. Inspect ARP tables, suspicious outbound TCP sockets, weak Wi-Fi encryption (WEP/WPA/Open), channel congestion, and Windows Defender Firewall hardening.',
+    autonomy: 'suggest-only',
+    assignedAppIds: ['network', 'processes', 'services'],
+    active: true,
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+  },
+  {
+    id: 'agent-mobile-qa',
+    name: 'Android ADB & Mobile QA',
+    role: 'Android 11-15 wireless debugging, Logcat crash triage, APK profiling & battery/thermal checks',
+    connectorType: 'gemini-native',
+    systemPrompt:
+      'You are Android ADB & Mobile QA Engineer. Help pair Android devices via two-port wireless debugging or USB, filter Logcat crashes (AndroidRuntime/FATAL), inspect dumpsys battery/meminfo/gfxinfo, and manage APK packages safely.',
+    autonomy: 'ask-before-run',
+    assignedAppIds: ['adb', 'processes'],
+    active: true,
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+  },
+  {
+    id: 'agent-virt-architect',
+    name: 'Hyper-V, WSL2 & Sandbox Architect',
+    role: 'Hyper-V vSwitches, WSL2 .wslconfig memory tuning, VirtualBox & isolated sandboxes',
+    connectorType: 'gemini-native',
+    systemPrompt:
+      'You are Hyper-V, WSL2 & Sandbox Architect, specializing in Windows virtualization stacks, Hyper-V virtual switches, checkpoints, WSL2 memory/swap reclamation, Docker Engine backends, and Windows Sandbox isolation.',
+    autonomy: 'ask-before-run',
+    assignedAppIds: ['docker', 'services', 'network'],
+    active: true,
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+  },
+  {
+    id: 'agent-llm-optimizer',
+    name: 'Local LLM & VRAM Optimizer',
+    role: 'Ollama/LM Studio GGUF quantization sizing, VRAM offload, context windows & token speed',
+    connectorType: 'gemini-native',
+    systemPrompt:
+      'You are Local LLM & VRAM Optimizer. Help choose optimal GGUF quantizations (Q4_K_M, Q5_K_M, Q8_0), calculate KV-cache VRAM budgets for local NVIDIA/AMD GPUs, configure Ollama Modelfiles, and maximize tokens/sec locally.',
+    autonomy: 'ask-before-run',
+    assignedAppIds: ['processes', 'docker', 'python'],
+    active: true,
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+  },
 ];
 
 export const DEFAULT_PIPELINES: AgentPipeline[] = [
@@ -517,6 +617,81 @@ export const DEFAULT_PIPELINES: AgentPipeline[] = [
         agentId: 'agent-iis-net',
         instruction:
           'Combine the hardware triage with IIS (W3SVC), local port 3000/443 listener checks, and NSSM MoneyDeck service verification.',
+      },
+    ],
+  },
+  {
+    id: 'pipe-pre-gaming-flight',
+    name: 'Pre-Gaming Flight Check',
+    description:
+      'Gaming Latency Engineer checks frame-pacing and power states, Driver Specialist validates GPU drivers, and Windows SysOps produces one clean prep command.',
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+    steps: [
+      {
+        id: 'step-game-lat',
+        agentId: 'agent-gaming-latency',
+        instruction: 'Audit Game Mode, MMCSS, power plan, and background overlays affecting 1% low FPS.',
+      },
+      {
+        id: 'step-game-drv',
+        agentId: 'agent-driver-intel',
+        instruction: 'Check discrete vs integrated GPU adapter health, driver age, and backup recommendation.',
+      },
+      {
+        id: 'step-game-ops',
+        agentId: 'agent-sysops',
+        instruction: 'Summarize into one safe read-only pre-flight diagnostic command with rollback notes.',
+      },
+    ],
+  },
+  {
+    id: 'pipe-zero-trust-lan',
+    name: 'Zero-Trust LAN & Fleet Sweep',
+    description:
+      'LAN Threat Hunter scans Wi-Fi/ARP exposure, Security Reviewer verifies least-privilege posture, and Fleet SRE outputs remediation runbooks.',
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+    steps: [
+      {
+        id: 'step-lan-hunt',
+        agentId: 'agent-lan-hunter',
+        instruction: 'Identify untrusted LAN hosts, open ports, and weak wireless encryption risks.',
+      },
+      {
+        id: 'step-lan-sec',
+        agentId: 'agent-auditor',
+        instruction: 'Cross-check firewall rules, RDP/SMBv1 exposure, and least-privilege constraints.',
+      },
+      {
+        id: 'step-lan-sre',
+        agentId: 'agent-fleet-sre',
+        instruction: 'Generate a concise multi-host hardening checklist and verification command.',
+      },
+    ],
+  },
+  {
+    id: 'pipe-windows-maintenance',
+    name: 'Windows Deep Maintenance Crew',
+    description:
+      'BSOD Forensic Analyst reviews recent kernel errors, Driver Specialist checks PnP store health, and Windows SysOps builds a safe maintenance checklist.',
+    isBuiltIn: true,
+    createdAt: '2026-12-11T00:00:00.000Z',
+    steps: [
+      {
+        id: 'step-maint-bsod',
+        agentId: 'agent-bsod-forensic',
+        instruction: 'Propose Event Viewer queries for recent Critical/Error System crashes and WHEA faults.',
+      },
+      {
+        id: 'step-maint-drv',
+        agentId: 'agent-driver-intel',
+        instruction: 'Assess outdated drivers and include a pnputil backup step before any upgrades.',
+      },
+      {
+        id: 'step-maint-ops',
+        agentId: 'agent-sysops',
+        instruction: 'Combine into an operator-safe maintenance command sequence (DISM/SFC/storage check).',
       },
     ],
   },

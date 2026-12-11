@@ -19,7 +19,8 @@ export type WindowsToolName =
   | 'ollama'
   | 'lms'
   | 'cmd'
-  | 'taskkill';
+  | 'taskkill'
+  | 'choco';
 
 /**
  * Discovers common Windows user-profile tool folders so services running under
@@ -123,6 +124,19 @@ export function resolveWindowsBinary(
         winJoin(sys32, 'nvidia-smi.exe'),
         winJoin(programFiles, 'NVIDIA Corporation', 'NVSMI', 'nvidia-smi.exe')
       );
+      // Modern NVIDIA DCH drivers may place nvidia-smi.exe inside DriverStore\FileRepository\nv*
+      try {
+        const repoDir = winJoin(sys32, 'DriverStore', 'FileRepository');
+        if (existsFn(repoDir)) {
+          for (const entry of fs.readdirSync(repoDir, { withFileTypes: true })) {
+            if (entry.isDirectory() && /^nv/i.test(entry.name)) {
+              candidates.push(winJoin(repoDir, entry.name, 'nvidia-smi.exe'));
+            }
+          }
+        }
+      } catch {
+        // ignore DriverStore scan errors
+      }
       break;
     case 'netsh':
       candidates.push(winJoin(sys32, 'netsh.exe'));
@@ -147,6 +161,12 @@ export function resolveWindowsBinary(
       break;
     case 'taskkill':
       candidates.push(winJoin(sys32, 'taskkill.exe'));
+      break;
+    case 'choco':
+      candidates.push(
+        'C:\\ProgramData\\chocolatey\\bin\\choco.exe',
+        'C:\\ProgramData\\chocolatey\\choco.exe'
+      );
       break;
     case 'ollama':
       candidates.push(
@@ -276,7 +296,17 @@ export function buildWindowsAugmentedEnv(
     winJoin(programFiles, 'NVIDIA Corporation', 'NVSMI'),
     winJoin(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0'),
     'C:\\ProgramData\\chocolatey\\bin',
-    ...discoverUserProfileToolDirs(),
+    ...discoverUserProfileToolDirs([
+      'scoop\\shims',
+      'AppData\\Local\\Android\\Sdk\\platform-tools',
+      'AppData\\Local\\Microsoft\\WindowsApps',
+      'AppData\\Local\\Programs\\Ollama',
+      'AppData\\Local\\Programs\\LM Studio\\resources\\app\\.webpack',
+      '.lmstudio\\bin',
+      '.cache\\lm-studio\\bin',
+      'AppData\\Local\\Programs\\Git\\cmd',
+      'AppData\\Local\\Programs\\Microsoft VS Code\\bin',
+    ]),
   ];
 
   const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'Path';

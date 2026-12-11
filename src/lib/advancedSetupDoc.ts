@@ -137,17 +137,28 @@ foreach ($varName in @("HTTP_X_FORWARDED_PROTO", "HTTP_X_FORWARDED_HOST")) {
   }
 }
 
-# 3. Create a local-only HTTPS certificate and trust it in THIS PC's Root store (zero browser warnings)
-$cert = New-SelfSignedCertificate \`
-  -DnsName $SiteHost, "localhost" \`
-  -FriendlyName "MoneyDeck Local HTTPS" \`
-  -CertStoreLocation "Cert:\\LocalMachine\\My" \`
-  -NotAfter (Get-Date).AddYears(5)
+# 3. Create or reuse a valid local-only HTTPS certificate (idempotent) and trust it in THIS PC's Root store
+$cert = Get-ChildItem "Cert:\\LocalMachine\\My" |
+  Where-Object { $_.FriendlyName -eq "MoneyDeck Local HTTPS" -and $_.NotAfter -gt (Get-Date).AddDays(30) } |
+  Sort-Object NotAfter -Descending |
+  Select-Object -First 1
 
-$cerPath = Join-Path $env:TEMP "moneydeck-local.cer"
-Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
-Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\\LocalMachine\\Root" | Out-Null
-Remove-Item $cerPath -Force
+if (-not $cert) {
+  $cert = New-SelfSignedCertificate \`
+    -DnsName $SiteHost, "localhost", "127.0.0.1" \`
+    -FriendlyName "MoneyDeck Local HTTPS" \`
+    -CertStoreLocation "Cert:\\LocalMachine\\My" \`
+    -KeyUsage DigitalSignature, KeyEncipherment \`
+    -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.1") \`
+    -NotAfter (Get-Date).AddYears(5)
+
+  $cerPath = Join-Path $env:TEMP "moneydeck-local.cer"
+  Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
+  Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\\LocalMachine\\Root" | Out-Null
+  Remove-Item $cerPath -Force
+} else {
+  Write-Host "Reusing existing valid MoneyDeck Local HTTPS certificate ($($cert.Thumbprint))." -ForegroundColor Cyan
+}
 
 # 4. Map 127.0.0.1 -> moneydeck.local in Windows hosts file (idempotent)
 $hostsFile = "$env:SystemRoot\\System32\\drivers\\etc\\hosts"
@@ -299,6 +310,10 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 & $NssmExe set $ServiceName AppStopMethodSkip 0
 & $NssmExe set $ServiceName AppExit Default Restart
 & $NssmExe set $ServiceName AppRestartDelay 3000
+
+# Optional: For full WSL2, VirtualBox, and scrcpy visibility (which are per-user in Windows),
+# you can configure NSSM to log on as your Windows user account instead of LocalSystem (Session 0):
+#   & $NssmExe set $ServiceName ObjectName ".\\$env:USERNAME" "YOUR_WINDOWS_PASSWORD"
 
 Start-Service -Name $ServiceName
 Get-Service -Name $ServiceName

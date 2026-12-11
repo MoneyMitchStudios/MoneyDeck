@@ -4,28 +4,34 @@ import {
   Bot,
   Cpu,
   FolderOpen,
+  GripHorizontal,
   HardDrive,
   Monitor,
+  Move,
   Pause,
   Play,
   Radio,
+  RotateCcw,
   ShieldAlert,
   Smartphone,
   Terminal,
-  Video,
-  X,
 } from 'lucide-react';
+import { api } from '../lib/api';
 import { useIsDarkTheme } from '../lib/useIsDarkTheme';
 import { usePrivacy } from '../lib/PrivacyContext';
 import { useTelemetryStore } from '../lib/TelemetryContext';
 import { lerpNumberArray, lerpScalar } from '../lib/telemetryMath';
 import { buildAviationRadarTargets, computePhosphorAlpha } from '../lib/radarMath';
+import { PanelAiAuditDrawer } from './PanelAiAuditDrawer';
 import type {
   AgentConfig,
   AiUsageTelemetry,
+  ApiConnectionConfig,
   AppPermission,
   AuditEntry,
   ExecutionMode,
+  ManagedServerSummary,
+  ReasoningPreset,
   SavedScript,
   SystemInfo,
   SystemMetrics,
@@ -42,10 +48,13 @@ export type TacticalNavTarget =
   | 'resources'
   | 'ops'
   | 'virt'
+  | 'win-updates'
+  | 'win-tweaker'
+  | 'win-registry'
+  | 'win-gaming'
   | 'adb'
   | 'network-radar'
   | 'security'
-  | 'policies'
   | 'audit';
 
 interface TacticalMeshHudViewProps {
@@ -60,13 +69,16 @@ interface TacticalMeshHudViewProps {
   aiUsage: AiUsageTelemetry | null;
   workspaces: WorkspaceProfile[];
   activeWorkspaceId: string;
+  connections?: ApiConnectionConfig[];
+  reasoningPreset?: ReasoningPreset;
+  onAuditUpdated?: () => void;
   onNavigate: (target: TacticalNavTarget) => void;
   onLaunchAgentInWorkbench: (agentId: string) => void;
   onSendCommandToWorkbench: (command: string, label?: string) => void;
 }
 
 export function TacticalMeshHudView({
-  token: _token,
+  token,
   systemInfo,
   systemMetrics,
   executionMode,
@@ -77,10 +89,14 @@ export function TacticalMeshHudView({
   aiUsage,
   workspaces,
   activeWorkspaceId,
+  connections = [],
+  reasoningPreset = 'balanced',
+  onAuditUpdated,
   onNavigate,
   onLaunchAgentInWorkbench,
   onSendCommandToWorkbench,
 }: TacticalMeshHudViewProps) {
+  const [aiAuditOpen, setAiAuditOpen] = useState(false);
   const isDark = useIsDarkTheme();
   const { privateMode, mIp, mHost, mPath, mSsid, mSerial, mText } = usePrivacy();
   const {
@@ -90,11 +106,17 @@ export function TacticalMeshHudView({
     adbOverview,
   } = useTelemetryStore();
 
+  const gravitySectionRef = useRef<HTMLElement | null>(null);
   const gravityCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const polyCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const radarCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  type OverlayBoxId = 'tokens' | 'radar' | 'poly' | 'orbit';
+  type PointOffset = { dx: number; dy: number };
+
   const [paused, setPaused] = useState(false);
+  const [sparkMetric, setSparkMetric] = useState<'ram' | 'cpu'>('ram');
+  const [fleetServers, setFleetServers] = useState<ManagedServerSummary[]>([]);
   const [compactMode, setCompactMode] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('moneydeck_hud_compact') === 'true';
@@ -107,7 +129,97 @@ export function TacticalMeshHudView({
   const [rotationOffset, setRotationOffset] = useState(0);
   const [tapeFilter, setTapeFilter] = useState<'ALL' | 'SHELL' | 'AI' | 'SEC'>('ALL');
   const [hoveredSector, setHoveredSector] = useState<number | null>(null);
-  const [showClipModal, setShowClipModal] = useState(false);
+
+  const [overlayOffsets, setOverlayOffsets] = useState<Record<OverlayBoxId, PointOffset>>(() => {
+    const empty: Record<OverlayBoxId, PointOffset> = {
+      tokens: { dx: 0, dy: 0 },
+      radar: { dx: 0, dy: 0 },
+      poly: { dx: 0, dy: 0 },
+      orbit: { dx: 0, dy: 0 },
+    };
+    try {
+      const raw = window.localStorage.getItem('moneydeck_hud_overlays_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<Record<OverlayBoxId, PointOffset>>;
+        return {
+          tokens: parsed.tokens ?? empty.tokens,
+          radar: parsed.radar ?? empty.radar,
+          poly: parsed.poly ?? empty.poly,
+          orbit: parsed.orbit ?? empty.orbit,
+        };
+      }
+    } catch {
+      // ignore malformed storage
+    }
+    return empty;
+  });
+
+  const [calloutOffsets, setCalloutOffsets] = useState<Record<string, PointOffset>>(() => {
+    try {
+      const raw = window.localStorage.getItem('moneydeck_hud_callouts_v1');
+      if (raw) return JSON.parse(raw) as Record<string, PointOffset>;
+    } catch {
+      // ignore
+    }
+    return {};
+  });
+  const [hoveredCalloutId, setHoveredCalloutId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('moneydeck_hud_overlays_v1', JSON.stringify(overlayOffsets));
+    } catch {
+      // ignore
+    }
+  }, [overlayOffsets]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('moneydeck_hud_callouts_v1', JSON.stringify(calloutOffsets));
+    } catch {
+      // ignore
+    }
+  }, [calloutOffsets]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadFleet = () => {
+      void api
+        .getFleetServers(token)
+        .then((res) => {
+          if (!cancelled) setFleetServers(res.servers);
+        })
+        .catch(() => {});
+    };
+    loadFleet();
+    const timer = window.setInterval(() => {
+      if (!document.hidden && !paused) loadFleet();
+    }, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [token, paused]);
+
+  const hasCustomLayout = useMemo(() => {
+    const anyOverlayMoved = Object.values(overlayOffsets).some(
+      (o) => Math.abs(o.dx) > 1 || Math.abs(o.dy) > 1
+    );
+    const anyCalloutMoved = Object.values(calloutOffsets).some(
+      (o) => Math.abs(o.dx) > 1 || Math.abs(o.dy) > 1
+    );
+    return anyOverlayMoved || anyCalloutMoved;
+  }, [overlayOffsets, calloutOffsets]);
+
+  function handleResetHudLayout() {
+    setOverlayOffsets({
+      tokens: { dx: 0, dy: 0 },
+      radar: { dx: 0, dy: 0 },
+      poly: { dx: 0, dy: 0 },
+      orbit: { dx: 0, dy: 0 },
+    });
+    setCalloutOffsets({});
+  }
 
   // Instant pre-warmed 24-point sparkline series from the global 45-sample ring buffer
   const ramHistory = useMemo(
@@ -127,12 +239,88 @@ export function TacticalMeshHudView({
     }
   }, [compactMode]);
 
-  // Drag state for interactive 3D gravity well camera
+  // Drag state for interactive 3D gravity well camera OR movable callout / overlay boxes
   const dragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
     active: false,
     lastX: 0,
     lastY: 0,
   });
+  const calloutRectsRef = useRef<
+    Array<{ id: string; x: number; y: number; w: number; h: number; nav?: TacticalNavTarget }>
+  >([]);
+  const calloutDragRef = useRef<{
+    id: string;
+    startX: number;
+    startY: number;
+    origDx: number;
+    origDy: number;
+    moved: boolean;
+    nav?: TacticalNavTarget;
+  } | null>(null);
+  const overlayDragRef = useRef<{
+    id: OverlayBoxId;
+    startX: number;
+    startY: number;
+    origDx: number;
+    origDy: number;
+  } | null>(null);
+
+  const gravityDrawRef = useRef<((advance: boolean) => void) | null>(null);
+  const onNavigateRef = useRef(onNavigate);
+  onNavigateRef.current = onNavigate;
+
+  useEffect(() => {
+    const onWinMove = (e: MouseEvent) => {
+      const cd = calloutDragRef.current;
+      if (cd) {
+        const deltaX = e.clientX - cd.startX;
+        const deltaY = e.clientY - cd.startY;
+        if (Math.abs(deltaX) > 3 || Math.abs(deltaY) > 3) {
+          cd.moved = true;
+        }
+        setCalloutOffsets((prev) => ({
+          ...prev,
+          [cd.id]: {
+            dx: Math.round(cd.origDx + deltaX),
+            dy: Math.round(cd.origDy + deltaY),
+          },
+        }));
+        return;
+      }
+      const ov = overlayDragRef.current;
+      if (!ov) return;
+      const dx = ov.origDx + (e.clientX - ov.startX);
+      const dy = ov.origDy + (e.clientY - ov.startY);
+      const rect = gravitySectionRef.current?.getBoundingClientRect();
+      const maxDx = rect ? Math.max(240, rect.width - 270) : 700;
+      const maxDy = rect ? Math.max(180, rect.height - 150) : 320;
+      setOverlayOffsets((prev) => ({
+        ...prev,
+        [ov.id]: {
+          dx: Math.max(-maxDx, Math.min(maxDx, Math.round(dx))),
+          dy: Math.max(-maxDy, Math.min(maxDy, Math.round(dy))),
+        },
+      }));
+    };
+    const onWinUp = () => {
+      if (calloutDragRef.current) {
+        const cd = calloutDragRef.current;
+        calloutDragRef.current = null;
+        if (!cd.moved && cd.nav) {
+          if (cd.id === 'ai-audit') setAiAuditOpen(true);
+          else onNavigateRef.current(cd.nav);
+        }
+      }
+      overlayDragRef.current = null;
+      dragRef.current.active = false;
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    return () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+    };
+  }, []);
 
   useEffect(() => {
     if (fovPreset === 'TILTED') setPitchTilt(0.56);
@@ -169,9 +357,15 @@ export function TacticalMeshHudView({
     return Math.max(30.0, Number((modeBase - fullApps * 1.5).toFixed(1)));
   }, [executionMode, apps]);
 
-  // Build genuine aviation radar blips from real Wi-Fi APs + LAN hosts + ADB devices
+  // Build genuine aviation radar blips from real Wi-Fi APs + LAN hosts + ADB devices + Managed Fleet Servers
   const realRadarBlips = useMemo(() => {
-    const items: Array<{ r: number; a: number; label: string; kind: 'wifi' | 'lan' | 'adb' }> = [];
+    const items: Array<{
+      r: number;
+      a: number;
+      label: string;
+      kind: 'wifi' | 'lan' | 'adb' | 'srv';
+      online?: boolean;
+    }> = [];
     const wifiTargets = buildAviationRadarTargets(
       (radarOverview?.wifiNetworks ?? []).slice(0, 6),
       privateMode
@@ -200,8 +394,23 @@ export function TacticalMeshHudView({
         kind: 'adb',
       });
     });
+    fleetServers.slice(0, 6).forEach((srv, idx) => {
+      items.push({
+        r: Math.min(0.92, 0.52 + idx * 0.08),
+        a: (idx * 1.05 + 1.1) % (Math.PI * 2),
+        label: `${srv.name.slice(0, 8)}${srv.telemetry ? ` ${srv.telemetry.cpuPct}%` : ''}`,
+        kind: 'srv',
+        online: srv.online,
+      });
+    });
     return items;
-  }, [radarOverview?.wifiNetworks, radarOverview?.lanDevices, adbOverview?.devices, privateMode]);
+  }, [
+    radarOverview?.wifiNetworks,
+    radarOverview?.lanDevices,
+    adbOverview?.devices,
+    fleetServers,
+    privateMode,
+  ]);
 
   // Ref holding live telemetry so canvases stay buttery-smooth and NEVER tear down on SSE ticks
   const liveHudRef = useRef({
@@ -218,6 +427,10 @@ export function TacticalMeshHudView({
     adbOverview,
     radarOverview,
     resourceSnap,
+    fleetServers,
+    reasoningPreset,
+    calloutOffsets,
+    hoveredCalloutId,
     auditCount: auditEntries.length,
     wsCount: workspaces.length,
     realRadarBlips,
@@ -237,6 +450,10 @@ export function TacticalMeshHudView({
     adbOverview,
     radarOverview,
     resourceSnap,
+    fleetServers,
+    reasoningPreset,
+    calloutOffsets,
+    hoveredCalloutId,
     auditCount: auditEntries.length,
     wsCount: workspaces.length,
     realRadarBlips,
@@ -434,6 +651,7 @@ export function TacticalMeshHudView({
       // Plot REAL TOP RUNNING OS PROCESSES orbiting in the gravity well (heavier memory = deeper orbit)
       const procs = st.resourceSnap?.topProcesses ?? [];
       const maxMem = Math.max(1, ...procs.map((p) => p.memoryMb));
+      const placedLabelRects: Array<{ x: number; y: number; w: number; h: number }> = [];
       procs.forEach((proc, idx) => {
         const memRatio = Math.min(1, proc.memoryMb / maxMem);
         // Heavier processes orbit closer to the center throat (r = 56..230)
@@ -464,37 +682,74 @@ export function TacticalMeshHudView({
           ctx.stroke();
         }
 
-        // Real process callout label
-        if (idx < 8) {
-          ctx.fillStyle = st.isDark ? 'rgba(245, 231, 214, 0.88)' : 'rgba(15, 23, 42, 0.9)';
+        // Top 5 process labels with collision-avoidance and right-callout safe zone
+        if (idx < 5) {
           ctx.font = 'bold 8.5px "JetBrains Mono", monospace';
           ctx.textAlign = 'left';
           const pName = proc.name.slice(0, 12);
-          ctx.fillText(`${pName} ${Math.round(proc.memoryMb)}M`, pt.x + dotSize + 4, pt.y + 3);
+          const labelText = `${pName} ${Math.round(proc.memoryMb)}M`;
+          const labelW = ctx.measureText(labelText).width + 6;
+          const labelH = 12;
+          const rightCalloutSafeX = w * 0.54;
+          const flipLeft = pt.x + dotSize + 4 + labelW > rightCalloutSafeX;
+          const lx = Math.max(8, flipLeft ? pt.x - dotSize - labelW - 2 : pt.x + dotSize + 4);
+          let ly = pt.y + 3;
+
+          for (let attempt = 0; attempt < 5; attempt++) {
+            const collides = placedLabelRects.some(
+              (r) =>
+                lx < r.x + r.w &&
+                lx + labelW > r.x &&
+                ly - labelH < r.y &&
+                ly > r.y - r.h
+            );
+            if (!collides) break;
+            ly += attempt % 2 === 0 ? -13 * Math.ceil((attempt + 1) / 2) : 13 * Math.ceil((attempt + 1) / 2);
+          }
+          placedLabelRects.push({ x: lx, y: ly, w: labelW, h: labelH });
+
+          ctx.fillStyle = st.isDark ? 'rgba(10, 8, 6, 0.78)' : 'rgba(255, 255, 255, 0.86)';
+          ctx.fillRect(lx - 2, ly - 9, labelW, 11);
+          ctx.fillStyle = st.isDark ? 'rgba(245, 231, 214, 0.94)' : 'rgba(15, 23, 42, 0.94)';
+          ctx.fillText(labelText, lx, ly);
         }
       });
 
-      // Plot REAL OUTER ORBITAL CONTACTS (Wi-Fi APs, LAN Hosts, ADB Devices) on perimeter ring (r = 285..345)
+      // Plot REAL OUTER ORBITAL CONTACTS (Wi-Fi APs, LAN Hosts, ADB Devices, Managed Network Servers)
       st.realRadarBlips.forEach((blip, idx) => {
-        const outerR = 278 + (idx % 3) * 24;
-        const theta = blip.a + time * 0.18;
+        const outerR = blip.kind === 'srv' ? 326 + (idx % 2) * 16 : 272 + (idx % 3) * 20;
+        const theta = blip.a + time * (blip.kind === 'srv' ? 0.12 : 0.18);
         const pt = project3D(outerR, theta, -4);
         ctx.fillStyle =
-          blip.kind === 'wifi'
-            ? st.isDark
+          blip.kind === 'srv'
+            ? blip.online
               ? '#3FB950'
-              : '#0EA5E9'
-            : blip.kind === 'adb'
-              ? st.isDark
-                ? '#FFD166'
-                : '#0369A1'
               : st.isDark
-                ? '#58A6FF'
-                : '#475569';
-        ctx.fillRect(pt.x - 2.5, pt.y - 2.5, 5, 5);
+                ? '#F59E0B'
+                : '#D97706'
+            : blip.kind === 'wifi'
+              ? st.isDark
+                ? '#3FB950'
+                : '#0EA5E9'
+              : blip.kind === 'adb'
+                ? st.isDark
+                  ? '#FFD166'
+                  : '#0369A1'
+                : st.isDark
+                  ? '#58A6FF'
+                  : '#475569';
+        if (blip.kind === 'srv') {
+          ctx.save();
+          ctx.translate(pt.x, pt.y);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillRect(-3.5, -3.5, 7, 7);
+          ctx.restore();
+        } else {
+          ctx.fillRect(pt.x - 2.5, pt.y - 2.5, 5, 5);
+        }
         ctx.font = '8px "JetBrains Mono", monospace';
         ctx.textAlign = 'left';
-        ctx.fillText(blip.label, pt.x + 5, pt.y + 2);
+        ctx.fillText(blip.label, pt.x + 6, pt.y + 2);
       });
 
       // Draw Singularity Core Badge showing real CPU / Integrity index
@@ -516,76 +771,144 @@ export function TacticalMeshHudView({
       ctx.font = `bold ${Math.max(6, Math.round(7 * scale))}px "JetBrains Mono", monospace`;
       ctx.fillText('CPU', corePt.x, corePt.y + 26 * scale);
 
-      // Right-hand Tactical Leader Callouts (100% real host telemetry)
+      // Movable Tactical Leader Callouts (drag anywhere on the 3D galaxy canvas or click to jump)
       const topProc = procs[0];
-      const calloutNodes = [
+      const onlineSrvCount = st.fleetServers.filter((s) => s.online).length;
+      const gpuLabel = st.resourceSnap?.gpu?.available
+        ? `${st.resourceSnap.gpu.name.slice(0, 14)} · ${st.resourceSnap.gpu.utilizationPct ?? 0}%`
+        : 'MULTI-GPU · AUTO-VAULT';
+
+      const calloutNodes: Array<{
+        id: string;
+        label: string;
+        sub: string;
+        ringIdx: number;
+        angleOffset: number;
+        nav: TacticalNavTarget;
+      }> = [
         {
+          id: 'top-proc',
           label: 'TOP OS PROCESS',
           sub: topProc ? `${topProc.name.slice(0, 11)} · ${Math.round(topProc.memoryMb)} MB` : 'SCANNING PROCS',
           ringIdx: 2,
           angleOffset: 0.28,
+          nav: 'ops',
         },
         {
+          id: 'sys-res',
           label: 'SYSTEM RESOURCES',
           sub: `CPU ${st.cpuLoadPct}% · RAM ${st.ramUsedPct}%`,
           ringIdx: 4,
           angleOffset: 0.68,
+          nav: 'resources',
         },
         {
-          label: 'AI ROUTER ENGINE',
+          id: 'fleet-srv',
+          label: 'SERVER FLEET AGENT',
+          sub: `${onlineSrvCount}/${st.fleetServers.length} ONLINE · CLIENT ZIP`,
+          ringIdx: 5,
+          angleOffset: 0.92,
+          nav: 'network-radar',
+        },
+        {
+          id: 'ai-audit',
+          label: `AI ENGINE (${st.reasoningPreset.toUpperCase()})`,
           sub: `${st.aiUsage?.totalRequests ?? 0} REQ · ${st.aiUsage?.totalEstTokens ?? 0} TOK`,
           ringIdx: 6,
           angleOffset: -0.18,
+          nav: 'ai-studio',
         },
         {
+          id: 'wifi-lan',
           label: 'WI-FI & LAN RADAR',
           sub: st.radarOverview
             ? `${st.radarOverview.wifiNetworks.length} APs · ${st.radarOverview.lanDevices.length} LAN`
             : 'SCANNING HOST',
           ringIdx: 8,
           angleOffset: -0.58,
+          nav: 'network-radar',
         },
         {
-          label: 'ANDROID ADB BRIDGE',
-          sub: st.adbOverview
-            ? st.adbOverview.adbInstalled
-              ? `${st.adbOverview.devices.length} DEVICE${st.adbOverview.devices.length === 1 ? '' : 'S'}`
-              : 'ADB NOT INSTALLED'
-            : 'SCANNING ADB',
+          id: 'gpu-gaming',
+          label: 'GAMING & DRIVERS',
+          sub: gpuLabel,
           ringIdx: 10,
           angleOffset: -0.96,
+          nav: 'win-gaming',
         },
         {
-          label: 'POLICY & AUDIT',
+          id: 'policy-audit',
+          label: 'POLICY & AUDIT VAULT',
           sub: `${st.auditCount} EVENTS · ${st.wsCount} VAULTS`,
           ringIdx: 12,
           angleOffset: 1.05,
+          nav: 'security',
         },
       ];
 
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
+      const nextRects: Array<{ id: string; x: number; y: number; w: number; h: number; nav?: TacticalNavTarget }> = [];
+      const boxW = Math.max(132, 152 * scale);
+      const boxH = Math.max(22, 24 * scale);
+
       calloutNodes.forEach((node, idx) => {
         const ringR = ringRadii[Math.min(node.ringIdx, ringRadii.length - 1)];
         const anchor = project3D(ringR * 0.55, node.angleOffset - rot * 0.65);
-        const labelX = cx + 150 * scale + (idx % 2) * 14 * scale;
-        const labelY = cy - 92 * scale + idx * 36 * scale;
+        const offset = st.calloutOffsets[node.id] ?? { dx: 0, dy: 0 };
+        const safeRightBound = w > 760 ? w - 280 - boxW : w - boxW - 12;
+        const baseX = Math.max(
+          278,
+          Math.min(safeRightBound, cx + 62 * scale + (idx % 2) * 14 * scale)
+        );
+        const baseY = cy - 116 * scale + idx * 34 * scale;
+        const labelX = Math.max(8, Math.min(w - boxW - 8, baseX + offset.dx));
+        const labelY = Math.max(18, Math.min(h - boxH - 12, baseY + offset.dy));
+        const boxTop = labelY - 12;
+
+        // Leader line connects dynamically to left or right edge of movable box
+        const attachX = labelX + boxW * 0.5 >= anchor.x ? labelX - 2 : labelX + boxW + 2;
+        const elbowX = labelX + boxW * 0.5 >= anchor.x ? labelX - 12 : labelX + boxW + 12;
+        const attachY = boxTop + boxH * 0.48;
 
         ctx.beginPath();
         ctx.moveTo(anchor.x, anchor.y);
-        ctx.lineTo(labelX - 14, labelY - 3);
-        ctx.lineTo(labelX - 3, labelY - 3);
-        ctx.strokeStyle = st.isDark ? 'rgba(255, 138, 0, 0.55)' : 'rgba(2, 132, 199, 0.65)';
-        ctx.lineWidth = 1;
+        ctx.lineTo(elbowX, attachY);
+        ctx.lineTo(attachX, attachY);
+        ctx.strokeStyle =
+          st.hoveredCalloutId === node.id
+            ? st.isDark
+              ? 'rgba(255, 180, 50, 0.95)'
+              : 'rgba(2, 132, 199, 0.95)'
+            : st.isDark
+              ? 'rgba(255, 138, 0, 0.55)'
+              : 'rgba(2, 132, 199, 0.65)';
+        ctx.lineWidth = st.hoveredCalloutId === node.id ? 1.5 : 1;
         ctx.stroke();
 
         ctx.fillStyle = st.isDark ? '#FF8A00' : '#0284C7';
         ctx.fillRect(anchor.x - 2, anchor.y - 2, 4, 4);
 
-        ctx.fillStyle = st.isDark ? 'rgba(11, 10, 9, 0.88)' : 'rgba(255, 255, 255, 0.94)';
-        ctx.fillRect(labelX, labelY - 12, 144 * scale, 22 * scale);
-        ctx.strokeStyle = st.isDark ? 'rgba(255, 138, 0, 0.45)' : 'rgba(56, 189, 248, 0.85)';
-        ctx.strokeRect(labelX, labelY - 12, 144 * scale, 22 * scale);
+        ctx.fillStyle = st.isDark ? 'rgba(11, 10, 9, 0.92)' : 'rgba(255, 255, 255, 0.96)';
+        ctx.fillRect(labelX, boxTop, boxW, boxH);
+        ctx.strokeStyle =
+          st.hoveredCalloutId === node.id
+            ? st.isDark
+              ? '#FFD166'
+              : '#0284C7'
+            : st.isDark
+              ? 'rgba(255, 138, 0, 0.55)'
+              : 'rgba(56, 189, 248, 0.9)';
+        ctx.lineWidth = st.hoveredCalloutId === node.id ? 1.4 : 1;
+        ctx.strokeRect(labelX, boxTop, boxW, boxH);
+
+        // Subtle drag-grip dots on top-right corner of movable callout box
+        ctx.fillStyle = st.isDark ? 'rgba(255, 138, 0, 0.5)' : 'rgba(2, 132, 199, 0.5)';
+        for (let gx = 0; gx < 2; gx++) {
+          for (let gy = 0; gy < 3; gy++) {
+            ctx.fillRect(labelX + boxW - 10 + gx * 3.5, boxTop + 4 + gy * 3.5, 1.8, 1.8);
+          }
+        }
 
         ctx.fillStyle = st.isDark ? '#FF8A00' : '#0369A1';
         ctx.font = `bold ${Math.max(8, Math.round(9 * scale))}px "JetBrains Mono", monospace`;
@@ -594,8 +917,18 @@ export function TacticalMeshHudView({
         ctx.fillStyle = st.isDark ? '#9E8264' : '#475569';
         ctx.font = `${Math.max(7, Math.round(8 * scale))}px "JetBrains Mono", monospace`;
         ctx.fillText(node.sub, labelX + 5, labelY + 7 * scale);
+
+        nextRects.push({
+          id: node.id,
+          x: labelX,
+          y: boxTop,
+          w: boxW,
+          h: boxH,
+          nav: node.nav,
+        });
       });
 
+      calloutRectsRef.current = nextRects;
       ctx.restore();
     };
 
@@ -608,15 +941,22 @@ export function TacticalMeshHudView({
       animId = window.requestAnimationFrame(tick);
     };
 
+    gravityDrawRef.current = draw;
     draw(false);
     animId = window.requestAnimationFrame(tick);
 
     return () => {
+      gravityDrawRef.current = null;
       window.cancelAnimationFrame(animId);
       ro.disconnect();
       io.disconnect();
     };
   }, [paused, compactMode, isDark, pitchTilt, rotationOffset]);
+
+  // Repaint canvas immediately when movable boxes, hover state, or fleet telemetry change (even when paused)
+  useEffect(() => {
+    gravityDrawRef.current?.(false);
+  }, [calloutOffsets, hoveredCalloutId, fleetServers, reasoningPreset]);
 
   // 2. Top-Right 3D Isometric Polyhedron — Driven by Real CPU, RAM & Integrity Vector
   useEffect(() => {
@@ -820,14 +1160,26 @@ export function TacticalMeshHudView({
         const by = cy + Math.sin(b.a) * maxR * b.r;
         const alpha = st.paused ? 0.9 : computePhosphorAlpha(b.a, sweepAngle);
         ctx.fillStyle =
-          b.kind === 'wifi'
-            ? st.isDark
-              ? `rgba(74, 222, 128, ${alpha})`
-              : `rgba(2, 132, 199, ${alpha})`
-            : st.isDark
-              ? `rgba(255, 138, 0, ${alpha})`
-              : `rgba(3, 105, 161, ${alpha})`;
-        ctx.fillRect(bx - 2, by - 2, 4, 4);
+          b.kind === 'srv'
+            ? b.online
+              ? `rgba(63, 185, 80, ${alpha})`
+              : `rgba(245, 158, 11, ${alpha})`
+            : b.kind === 'wifi'
+              ? st.isDark
+                ? `rgba(74, 222, 128, ${alpha})`
+                : `rgba(2, 132, 199, ${alpha})`
+              : st.isDark
+                ? `rgba(255, 138, 0, ${alpha})`
+                : `rgba(3, 105, 161, ${alpha})`;
+        if (b.kind === 'srv') {
+          ctx.save();
+          ctx.translate(bx, by);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillRect(-2.5, -2.5, 5, 5);
+          ctx.restore();
+        } else {
+          ctx.fillRect(bx - 2, by - 2, 4, 4);
+        }
       }
 
       if (!st.paused) {
@@ -935,19 +1287,25 @@ export function TacticalMeshHudView({
 
   // Subsystem bars flanking the central circular gauge (100% real host state, clickable deep-links)
   const leftSubsystems: Array<{ label: string; pct: number; val: string; nav: TacticalNavTarget }> = [
-    { label: 'POLICY MODE', pct: policyScore, val: modeShort, nav: 'policies' },
-    { label: 'SCOPED APPS', pct: apps.length > 0 ? Math.round((scopedAppsCount / apps.length) * 100) : 0, val: `${scopedAppsCount}/${apps.length}`, nav: 'policies' },
-    { label: 'AUDIT LOGS', pct: Math.min(100, auditEntries.length * 5), val: `${auditEntries.length} EVT`, nav: 'policies' },
+    { label: 'POLICY MODE', pct: policyScore, val: modeShort, nav: 'security' },
+    { label: 'SCOPED APPS', pct: apps.length > 0 ? Math.round((scopedAppsCount / apps.length) * 100) : 0, val: `${scopedAppsCount}/${apps.length}`, nav: 'security' },
+    { label: 'AUDIT LOGS', pct: Math.min(100, auditEntries.length * 5), val: `${auditEntries.length} EVT`, nav: 'security' },
     { label: 'WORKSPACES', pct: Math.min(100, workspaces.length * 25), val: `${workspaces.length} DIR`, nav: 'workspace' },
     { label: 'AI AGENTS', pct: agents.length > 0 ? Math.round((activeAgentsCount / agents.length) * 100) : 0, val: `${activeAgentsCount}/${agents.length}`, nav: 'agents' },
     { label: 'AI TOKENS', pct: Math.min(100, (aiUsage?.totalRequests ?? 0) * 10), val: `${aiUsage?.totalRequests ?? 0} REQ`, nav: 'ai-studio' },
   ];
 
+  const onlineServersCount = fleetServers.filter((s) => s.online).length;
   const rightSubsystems: Array<{ label: string; pct: number; val: string; nav: TacticalNavTarget }> = [
     { label: 'WI-FI APs', pct: Math.min(100, (radarOverview?.wifiNetworks.length ?? 0) * 20), val: `${radarOverview?.wifiNetworks.length ?? 0} APs`, nav: 'network-radar' },
     { label: 'LAN HOSTS', pct: Math.min(100, (radarOverview?.lanDevices.length ?? 0) * 15), val: `${radarOverview?.lanDevices.length ?? 0} ARP`, nav: 'network-radar' },
+    {
+      label: 'FLEET SRV',
+      pct: fleetServers.length > 0 ? Math.round((onlineServersCount / fleetServers.length) * 100) : 0,
+      val: `${onlineServersCount}/${fleetServers.length} ON`,
+      nav: 'network-radar',
+    },
     { label: 'ANDROID ADB', pct: adbOverview?.adbInstalled ? 100 : 0, val: adbOverview ? `${adbOverview.devices.length} DEV` : 'SCAN', nav: 'adb' },
-    { label: 'SOCKETS', pct: Math.min(100, (radarOverview?.activeConnections.length ?? 0) * 5), val: `${radarOverview?.activeConnections.length ?? 0} OPEN`, nav: 'ops' },
     { label: 'HOST RAM', pct: ramUsedPct, val: `${ramUsedPct}%`, nav: 'resources' },
     { label: 'CPU LOAD', pct: cpuLoadPct, val: `${cpuLoadPct}%`, nav: 'resources' },
   ];
@@ -997,6 +1355,16 @@ export function TacticalMeshHudView({
             <Cpu className="w-3 h-3" />
             <span>{compactMode ? 'LOW-POWER: ON' : 'COMPACT HUD'}</span>
           </button>
+          {!compactMode && hasCustomLayout && (
+            <button
+              type="button"
+              onClick={handleResetHudLayout}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] uppercase border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A] hover:border-[#0284C7] dark:border-[#2C1F12] dark:bg-transparent dark:text-[#FF8A00] dark:hover:border-[#FF8A00]"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>RESET BOXES</span>
+            </button>
+          )}
           {!compactMode && (
             <button
               type="button"
@@ -1013,14 +1381,27 @@ export function TacticalMeshHudView({
           )}
           <button
             type="button"
-            onClick={() => setShowClipModal(true)}
-            className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] uppercase border border-[#38BDF8] bg-[#F0F9FF] text-[#0369A1] hover:bg-[#E0F2FE] dark:border-[#FF8A00]/60 dark:bg-transparent dark:text-[#FF8A00] dark:hover:bg-[#FF8A00]/15 font-semibold"
+            onClick={() => setAiAuditOpen(true)}
+            aria-label="Open Advanced AI Audit for 3D Tactical Deck"
+            className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] uppercase border border-[#16A34A] bg-[#ECFDF5] text-[#15803D] hover:bg-[#DCFCE7] dark:border-[#3FB950]/70 dark:bg-[#0F2417] dark:text-[#3FB950] dark:hover:bg-[#173624] font-bold"
           >
-            <Video className="w-3 h-3" />
-            <span>REFERENCE CLIP</span>
+            <Bot className="w-3 h-3" />
+            <span>AI AUDIT ({reasoningPreset.toUpperCase()})</span>
           </button>
         </div>
       </div>
+
+      <PanelAiAuditDrawer
+        open={aiAuditOpen}
+        onClose={() => setAiAuditOpen(false)}
+        token={token}
+        sectionId="mesh-hud"
+        sectionLabel="3D Tactical Deck"
+        connections={connections}
+        defaultReasoningPreset={reasoningPreset}
+        onSendCommandToWorkbench={onSendCommandToWorkbench}
+        onAuditUpdated={onAuditUpdated}
+      />
 
       {/* =====================================================================
           HERO 3D GRAVITY-WELL / SINGULARITY VIEWPORT OR LOW-POWER COMPACT GRID
@@ -1060,9 +1441,21 @@ export function TacticalMeshHudView({
               },
               {
                 nav: 'network-radar' as TacticalNavTarget,
-                title: '13 · WI-FI RADAR',
-                metric: `${radarOverview?.wifiNetworks.length ?? 0} APs · ${radarOverview?.lanDevices.length ?? 0} LAN`,
-                detail: `${radarOverview?.activeConnections.length ?? 0} open sockets`,
+                title: '13 · WI-FI, LAN & FLEET',
+                metric: `${fleetServers.filter((s) => s.online).length}/${fleetServers.length} SRV · ${radarOverview?.lanDevices.length ?? 0} LAN`,
+                detail: `${radarOverview?.wifiNetworks.length ?? 0} APs · ${radarOverview?.activeConnections.length ?? 0} sockets`,
+              },
+              {
+                nav: 'win-updates' as TacticalNavTarget,
+                title: '09 · DRIVERS & MULTI-GPU',
+                metric: resourceSnap?.gpu?.available ? resourceSnap.gpu.name.slice(0, 18) : 'HARDWARE MATCH',
+                detail: 'Installed drivers & 7+ feeds',
+              },
+              {
+                nav: 'win-gaming' as TacticalNavTarget,
+                title: '12 · GAMING & VAULT',
+                metric: 'FPS / VISUALS / UNDO',
+                detail: '1-Click Restore & .ps1 export',
               },
               {
                 nav: 'adb' as TacticalNavTarget,
@@ -1083,14 +1476,14 @@ export function TacticalMeshHudView({
                 detail: 'DLP, FIM & Session Policy',
               },
               {
-                nav: 'policies' as TacticalNavTarget,
+                nav: 'security' as TacticalNavTarget,
                 title: '15 · AUDIT LEDGER',
                 metric: `${scopedAppsCount}/${apps.length} APPS`,
-                detail: 'Policies & Monthly Archives',
+                detail: `${reasoningPreset.toUpperCase()} AI Audits Ready`,
               },
             ].map((tile) => (
               <button
-                key={tile.nav}
+                key={tile.nav + tile.title}
                 type="button"
                 onClick={() => onNavigate(tile.nav)}
                 className="text-left p-2.5 border border-[#CBD5E1] dark:border-[#2C1F12] bg-[#F8FAFC] dark:bg-[#120E0B] hover:border-[#0284C7] dark:hover:border-[#FF8A00] transition-colors space-y-1"
@@ -1110,12 +1503,46 @@ export function TacticalMeshHudView({
         </section>
       ) : (
       <section
+        ref={gravitySectionRef}
         aria-label="3D Gravity-Well Singularity Topology"
-        className="hud-reticle relative bg-[#F4F7FB] dark:bg-[#050507] border border-[#CBD5E1] dark:border-[#2C1F12] h-[390px] sm:h-[430px] overflow-hidden"
+        className="hud-reticle relative bg-[#F4F7FB] dark:bg-[#050507] border border-[#CBD5E1] dark:border-[#2C1F12] h-[400px] sm:h-[440px] overflow-hidden"
         onMouseDown={(e) => {
+          const canvas = gravityCanvasRef.current;
+          if (canvas && e.target === canvas) {
+            const rect = canvas.getBoundingClientRect();
+            const px = e.clientX - rect.left;
+            const py = e.clientY - rect.top;
+            const hit = calloutRectsRef.current.find(
+              (r) => px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+            );
+            if (hit) {
+              const cur = calloutOffsets[hit.id] ?? { dx: 0, dy: 0 };
+              calloutDragRef.current = {
+                id: hit.id,
+                startX: e.clientX,
+                startY: e.clientY,
+                origDx: cur.dx,
+                origDy: cur.dy,
+                moved: false,
+                nav: hit.nav,
+              };
+              return;
+            }
+          }
           dragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
         }}
         onMouseMove={(e) => {
+          if (calloutDragRef.current || overlayDragRef.current) return;
+          const canvas = gravityCanvasRef.current;
+          if (canvas && !dragRef.current.active) {
+            const rect = canvas.getBoundingClientRect();
+            const px = e.clientX - rect.left;
+            const py = e.clientY - rect.top;
+            const hit = calloutRectsRef.current.find(
+              (r) => px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+            );
+            setHoveredCalloutId(hit?.id ?? null);
+          }
           if (!dragRef.current.active) return;
           const dx = e.clientX - dragRef.current.lastX;
           const dy = e.clientY - dragRef.current.lastY;
@@ -1123,37 +1550,71 @@ export function TacticalMeshHudView({
           setRotationOffset((r) => r + dx * 0.008);
           setPitchTilt((t) => Math.min(0.88, Math.max(0.28, t + dy * 0.003)));
         }}
-        onMouseUp={() => {
-          dragRef.current.active = false;
-        }}
         onMouseLeave={() => {
-          dragRef.current.active = false;
+          if (!calloutDragRef.current) {
+            setHoveredCalloutId(null);
+          }
         }}
       >
         <canvas
           ref={gravityCanvasRef}
-          className="w-full h-full block cursor-grab active:cursor-grabbing"
+          data-testid="galaxy-mesh-canvas"
+          className={`w-full h-full block ${
+            hoveredCalloutId ? 'cursor-move' : 'cursor-grab active:cursor-grabbing'
+          }`}
         />
 
-        {/* OVERLAY 1 (Top-Left): ACTIVE TOKENS & SHELL STREAM */}
-        <div className="absolute top-3 left-3 w-64 bg-white/95 dark:bg-[#0B0A09]/92 border border-[#CBD5E1] dark:border-[#2C1F12] shadow-sm dark:shadow-none p-2.5 space-y-1.5 pointer-events-auto">
-          <div className="flex items-center justify-between text-[10px] uppercase tracking-wider">
-            <span className="font-bold text-[#0284C7] dark:text-[#FF8A00]">◆ ACTIVE TOKENS // AI</span>
+        {/* Bottom-Center Subtle Interaction Hint */}
+        <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 px-2.5 py-0.5 text-[9px] uppercase tracking-wider bg-white/85 dark:bg-[#0B0A09]/85 border border-[#CBD5E1] dark:border-[#2C1F12] text-[#475569] dark:text-[#9E8264]">
+          DRAG CALLOUT BOXES OR CORNER CARDS · DRAG MESH TO ORBIT
+        </div>
+
+        {/* OVERLAY 1 (Top-Left, Movable): ACTIVE TOKENS & STREAM */}
+        <div
+          style={{
+            transform: `translate3d(${overlayOffsets.tokens.dx}px, ${overlayOffsets.tokens.dy}px, 0)`,
+          }}
+          className="absolute top-3 left-3 w-64 bg-white/95 dark:bg-[#0B0A09]/92 border border-[#CBD5E1] dark:border-[#2C1F12] shadow-sm dark:shadow-none p-2.5 space-y-1.5 pointer-events-auto"
+        >
+          <div
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              overlayDragRef.current = {
+                id: 'tokens',
+                startX: e.clientX,
+                startY: e.clientY,
+                origDx: overlayOffsets.tokens.dx,
+                origDy: overlayOffsets.tokens.dy,
+              };
+            }}
+            title="Drag box across 3D galaxy mesh"
+            className="flex items-center justify-between text-[10px] uppercase tracking-wider cursor-move pb-0.5 border-b border-transparent hover:border-[#0284C7]/40 dark:hover:border-[#FF8A00]/40"
+          >
+            <span className="font-bold text-[#0284C7] dark:text-[#FF8A00] inline-flex items-center gap-1">
+              <Move className="w-2.5 h-2.5 opacity-75" />
+              <span>AI &amp; HOST STREAM</span>
+            </span>
             <span className="text-[#475569] dark:text-[#9E8264] tabular-nums">
-              {aiUsage?.totalRequests ?? 0} REQ · {aiUsage?.totalEstTokens ?? 0} TOK
+              {aiUsage?.totalRequests ?? 0} REQ · {reasoningPreset.toUpperCase()}
             </span>
           </div>
           <div className="flex items-baseline justify-between gap-2">
-            <span className="text-sm font-bold text-[#0F172A] dark:text-[#F5E7D6] tabular-nums truncate">
-              {aiUsage?.lastModelUsed || systemInfo?.modelName || 'No model active'}
+            <span className="text-xs font-bold text-[#0F172A] dark:text-[#F5E7D6] tabular-nums truncate">
+              {aiUsage?.lastModelUsed || systemInfo?.modelName || 'gemini-4-hydrogen'}
             </span>
-            <span className="text-[10px] text-[#0284C7] dark:text-[#FF8A00] font-semibold shrink-0">
-              {mIp(radarOverview?.localIp || '127.0.0.1')}
-            </span>
+            <button
+              type="button"
+              onClick={() => setSparkMetric((m) => (m === 'ram' ? 'cpu' : 'ram'))}
+              className="text-[9px] px-1 border border-[#CBD5E1] dark:border-[#2C1F12] text-[#0284C7] dark:text-[#FF8A00] font-semibold shrink-0"
+            >
+              {sparkMetric.toUpperCase()} SPARK
+            </button>
           </div>
-          {/* Live Audit / Token Sparkline */}
+          {/* Live RAM / CPU Sparkline */}
           {(() => {
-            const pts = (ramHistory.length >= 2 ? ramHistory : [ramUsedPct, ramUsedPct]).map(
+            const series = sparkMetric === 'cpu' ? cpuHistory : ramHistory;
+            const fallbackVal = sparkMetric === 'cpu' ? cpuLoadPct : ramUsedPct;
+            const pts = (series.length >= 2 ? series : [fallbackVal, fallbackVal]).map(
               (pct, idx, arr) => {
                 const x = Math.round((idx / Math.max(1, arr.length - 1)) * 180);
                 const y = Math.round(26 - (Math.min(100, Math.max(0, pct)) / 100) * 22);
@@ -1178,34 +1639,55 @@ export function TacticalMeshHudView({
               </svg>
             );
           })()}
-          <div className="flex items-center justify-between pt-0.5">
+          <div className="flex items-center justify-between gap-1 pt-0.5">
             <button
               type="button"
               onClick={() => onNavigate('workbench')}
               className="px-2 py-0.5 text-[10px] uppercase border border-[#0284C7] bg-[#E0F2FE] text-[#0369A1] hover:bg-[#BAE6FD] dark:border-[#FF8A00] dark:bg-transparent dark:text-[#FF8A00] dark:hover:bg-[#FF8A00]/15 font-semibold"
             >
-              OPEN WORKBENCH [1]
+              WORKBENCH [1]
             </button>
             <button
               type="button"
-              onClick={() => onNavigate('ai-studio')}
-              className="px-2 py-0.5 text-[10px] uppercase border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A] hover:border-[#0284C7] dark:border-[#2C1F12] dark:bg-transparent dark:text-[#F5E7D6] dark:hover:border-[#FF8A00]"
+              onClick={() => setAiAuditOpen(true)}
+              className="px-2 py-0.5 text-[10px] uppercase border border-[#16A34A] dark:border-[#3FB950] text-[#15803D] dark:text-[#3FB950] font-semibold"
             >
-              AI STUDIO [4]
+              RUN AUDIT
             </button>
           </div>
         </div>
 
-        {/* OVERLAY 2 (Bottom-Left): SUBSPACE RADAR // WI-FI & LAN SWEEP */}
-        <div className="absolute bottom-3 left-3 w-64 bg-white/95 dark:bg-[#0B0A09]/92 border border-[#CBD5E1] dark:border-[#2C1F12] shadow-sm dark:shadow-none p-2.5 space-y-1.5 pointer-events-auto">
-          <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider whitespace-nowrap">
-            <span className="font-bold text-[#0284C7] dark:text-[#FF8A00]">◆ SUBSPACE RADAR</span>
+        {/* OVERLAY 2 (Bottom-Left, Movable): SUBSPACE RADAR // WI-FI, LAN & FLEET */}
+        <div
+          style={{
+            transform: `translate3d(${overlayOffsets.radar.dx}px, ${overlayOffsets.radar.dy}px, 0)`,
+          }}
+          className="absolute bottom-3 left-3 w-64 bg-white/95 dark:bg-[#0B0A09]/92 border border-[#CBD5E1] dark:border-[#2C1F12] shadow-sm dark:shadow-none p-2.5 space-y-1.5 pointer-events-auto"
+        >
+          <div
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              overlayDragRef.current = {
+                id: 'radar',
+                startX: e.clientX,
+                startY: e.clientY,
+                origDx: overlayOffsets.radar.dx,
+                origDy: overlayOffsets.radar.dy,
+              };
+            }}
+            title="Drag box across 3D galaxy mesh"
+            className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider whitespace-nowrap cursor-move pb-0.5 border-b border-transparent hover:border-[#0284C7]/40 dark:hover:border-[#FF8A00]/40"
+          >
+            <span className="font-bold text-[#0284C7] dark:text-[#FF8A00] inline-flex items-center gap-1">
+              <Move className="w-2.5 h-2.5 opacity-75" />
+              <span>SUBSPACE RADAR</span>
+            </span>
             <button
               type="button"
               onClick={() => onNavigate('network-radar')}
               className="text-[10px] text-[#0284C7] dark:text-[#FF8A00] font-semibold hover:underline shrink-0"
             >
-              RADAR [13] →
+              FLEET &amp; LAN [13] →
             </button>
           </div>
           <div className="flex items-center gap-2.5">
@@ -1216,30 +1698,20 @@ export function TacticalMeshHudView({
                   ? `${radarOverview.wifiNetworks.length} APs · ${radarOverview.lanDevices.length} LAN`
                   : 'Scanning host...'}
               </p>
+              <p className="text-[#15803D] dark:text-[#3FB950] font-semibold truncate">
+                SERVERS: {fleetServers.filter((s) => s.online).length}/{fleetServers.length} ONLINE
+              </p>
               <p className="text-[#475569] dark:text-[#9E8264] truncate">
                 {radarOverview
                   ? `HOST: ${mIp(radarOverview.localIp)} (${radarOverview.activeConnections.length} SOCK)`
                   : 'Probing sockets...'}
               </p>
               {(adbOverview?.devices ?? []).length === 0 ? (
-                <p className="text-[#475569] dark:text-[#9E8264] truncate">ADB: No devices attached</p>
+                <p className="text-[#475569] dark:text-[#9E8264] truncate">ADB: No devices</p>
               ) : (
-                (adbOverview?.devices ?? []).slice(0, 2).map((dev) => (
+                (adbOverview?.devices ?? []).slice(0, 1).map((dev) => (
                   <p key={dev.serial} className="text-[#0284C7] dark:text-[#FF8A00] font-semibold truncate">
-                    ADB: {privateMode ? mSerial(dev.serial) : dev.model.slice(0, 12)} ({dev.transport.toUpperCase()})
-                  </p>
-                ))
-              )}
-              {(radarOverview?.wifiNetworks ?? []).length > 0 ? (
-                <p className="text-[#0284C7] dark:text-[#3FB950] truncate font-semibold">
-                  AP: {mSsid(radarOverview!.wifiNetworks[0].ssid, 0)} ({radarOverview!.wifiNetworks[0].rssiDbm} dBm)
-                </p>
-              ) : (radarOverview?.lanDevices ?? []).length === 0 ? (
-                <p className="text-[#475569] dark:text-[#9E8264] truncate">LAN: No ARP neighbors</p>
-              ) : (
-                (radarOverview?.lanDevices ?? []).slice(0, 1).map((lan) => (
-                  <p key={lan.ipAddress} className="text-[#475569] dark:text-[#9E8264] truncate">
-                    LAN: {mIp(lan.ipAddress)} ({lan.deviceType})
+                    ADB: {privateMode ? mSerial(dev.serial) : dev.model.slice(0, 12)}
                   </p>
                 ))
               )}
@@ -1247,10 +1719,31 @@ export function TacticalMeshHudView({
           </div>
         </div>
 
-        {/* OVERLAY 3 (Top-Right): ISOMETRIC POLYHEDRON // HOST TOPOLOGY */}
-        <div className="hidden md:block absolute top-3 right-3 w-64 bg-white/95 dark:bg-[#0B0A09]/92 border border-[#CBD5E1] dark:border-[#2C1F12] shadow-sm dark:shadow-none p-2.5 space-y-1.5 pointer-events-auto">
-          <div className="flex items-center justify-between text-[10px] uppercase tracking-wider">
-            <span className="font-bold text-[#0284C7] dark:text-[#FF8A00]">◆ ISOMETRIC TOPOLOGY</span>
+        {/* OVERLAY 3 (Top-Right, Movable): ISOMETRIC POLYHEDRON // HOST & FLEET TOPOLOGY */}
+        <div
+          style={{
+            transform: `translate3d(${overlayOffsets.poly.dx}px, ${overlayOffsets.poly.dy}px, 0)`,
+          }}
+          className="hidden md:block absolute top-3 right-3 w-64 bg-white/95 dark:bg-[#0B0A09]/92 border border-[#CBD5E1] dark:border-[#2C1F12] shadow-sm dark:shadow-none p-2.5 space-y-1.5 pointer-events-auto"
+        >
+          <div
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              overlayDragRef.current = {
+                id: 'poly',
+                startX: e.clientX,
+                startY: e.clientY,
+                origDx: overlayOffsets.poly.dx,
+                origDy: overlayOffsets.poly.dy,
+              };
+            }}
+            title="Drag box across 3D galaxy mesh"
+            className="flex items-center justify-between text-[10px] uppercase tracking-wider cursor-move pb-0.5 border-b border-transparent hover:border-[#0284C7]/40 dark:hover:border-[#FF8A00]/40"
+          >
+            <span className="font-bold text-[#0284C7] dark:text-[#FF8A00] inline-flex items-center gap-1">
+              <Move className="w-2.5 h-2.5 opacity-75" />
+              <span>ISOMETRIC TOPOLOGY</span>
+            </span>
             <span className="text-[#0F172A] dark:text-[#F5E7D6] font-bold tabular-nums">IDX {Math.round(integrityPct)}</span>
           </div>
           <div className="flex items-center gap-2">
@@ -1276,6 +1769,29 @@ export function TacticalMeshHudView({
               </div>
               <div>
                 <div className="flex justify-between">
+                  <span className="text-[#475569] dark:text-[#9E8264]">FLEET</span>
+                  <span className="text-[#15803D] dark:text-[#3FB950] font-semibold tabular-nums">
+                    {fleetServers.filter((s) => s.online).length}/{fleetServers.length}
+                  </span>
+                </div>
+                <div className="h-1 bg-[#E2E8F0] dark:bg-[#1C140D]">
+                  <div
+                    className="h-1 bg-[#16A34A] dark:bg-[#3FB950]"
+                    style={{
+                      width: `${
+                        fleetServers.length > 0
+                          ? Math.round(
+                              (fleetServers.filter((s) => s.online).length / fleetServers.length) *
+                                100
+                            )
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+              <div>
+                <div className="flex justify-between">
                   <span className="text-[#475569] dark:text-[#9E8264]">ZERO-TRUST</span>
                   <span className="text-[#0284C7] dark:text-[#FF8A00] font-semibold tabular-nums">{integrityPct}%</span>
                 </div>
@@ -1287,18 +1803,46 @@ export function TacticalMeshHudView({
           </div>
         </div>
 
-        {/* OVERLAY 4 (Bottom-Right): ORBIT TRACKER // QUICK MODULE LAUNCHER */}
-        <div className="hidden md:block absolute bottom-3 right-3 w-64 bg-white/95 dark:bg-[#0B0A09]/92 border border-[#CBD5E1] dark:border-[#2C1F12] shadow-sm dark:shadow-none p-2.5 space-y-1.5 pointer-events-auto">
-          <div className="flex items-center justify-between text-[10px] uppercase tracking-wider">
-            <span className="font-bold text-[#0284C7] dark:text-[#FF8A00]">◆ ORBIT TRACKER // NODES</span>
-            <span className="text-[#475569] dark:text-[#9E8264]">LIVE</span>
+        {/* OVERLAY 4 (Bottom-Right, Movable): ORBIT TRACKER // QUICK MODULE LAUNCHER */}
+        <div
+          style={{
+            transform: `translate3d(${overlayOffsets.orbit.dx}px, ${overlayOffsets.orbit.dy}px, 0)`,
+          }}
+          className="hidden md:block absolute bottom-3 right-3 w-64 bg-white/95 dark:bg-[#0B0A09]/92 border border-[#CBD5E1] dark:border-[#2C1F12] shadow-sm dark:shadow-none p-2.5 space-y-1.5 pointer-events-auto"
+        >
+          <div
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              overlayDragRef.current = {
+                id: 'orbit',
+                startX: e.clientX,
+                startY: e.clientY,
+                origDx: overlayOffsets.orbit.dx,
+                origDy: overlayOffsets.orbit.dy,
+              };
+            }}
+            title="Drag box across 3D galaxy mesh"
+            className="flex items-center justify-between text-[10px] uppercase tracking-wider cursor-move pb-0.5 border-b border-transparent hover:border-[#0284C7]/40 dark:hover:border-[#FF8A00]/40"
+          >
+            <span className="font-bold text-[#0284C7] dark:text-[#FF8A00] inline-flex items-center gap-1">
+              <Move className="w-2.5 h-2.5 opacity-75" />
+              <span>ORBIT TRACKER // NODES</span>
+            </span>
+            <span className="text-[#475569] dark:text-[#9E8264] inline-flex items-center gap-1">
+              <GripHorizontal className="w-3 h-3" />
+              <span>DRAG</span>
+            </span>
           </div>
           <div className="divide-y divide-[#E2E8F0] dark:divide-[#2C1F12]/70 text-[10px]">
             {[
-              { label: '01. WORKBENCH TTY', meta: 'PWSH 7 / WSL', nav: 'workbench' as const },
-              { label: '02. MULTI-WORKSPACE', meta: `${workspaces.length} VAULTS`, nav: 'workspace' as const },
-              { label: '08. HYPER-V & VMs', meta: 'VMMS AUTO', nav: 'virt' as const },
-              { label: '14. ANDROID ADB AI', meta: 'USB / WIFI', nav: 'adb' as const },
+              { label: '09. DRIVERS & MULTI-GPU', meta: 'HW MATCH', nav: 'win-updates' as const },
+              { label: '12. GAMING & VAULT', meta: '1-CLICK UNDO', nav: 'win-gaming' as const },
+              {
+                label: '13. SERVER FLEET',
+                meta: `${fleetServers.filter((s) => s.online).length}/${fleetServers.length} ON`,
+                nav: 'network-radar' as const,
+              },
+              { label: '04. AI STUDIO', meta: reasoningPreset.toUpperCase(), nav: 'ai-studio' as const },
               { label: '15. ZERO-TRUST DLP', meta: 'SHA-256 FIM', nav: 'security' as const },
             ].map((row) => (
               <button
@@ -1613,11 +2157,11 @@ export function TacticalMeshHudView({
           </div>
         </section>
 
-        {/* PANE 2: HYPER-V & ANDROID ADB INFRASTRUCTURE */}
+        {/* PANE 2: FLEET SERVERS, HYPER-V & HARDWARE INFRA */}
         <section className="hud-reticle bg-white dark:bg-[#0B0A09] border border-[#CBD5E1] dark:border-[#2C1F12] p-3 space-y-2">
           <div className="flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#2C1F12] pb-1">
             <span className="text-[10px] font-bold uppercase tracking-wider text-[#0284C7] dark:text-[#FF8A00]">
-              ◆ HOST INFRA &amp; ADB BRIDGE
+              ◆ FLEET, INFRA &amp; DRIVERS
             </span>
             <span className="text-[10px] text-[#0284C7] dark:text-[#FF8A00] font-bold">
               {systemInfo?.platform?.toUpperCase() ?? 'HOST'}
@@ -1625,17 +2169,17 @@ export function TacticalMeshHudView({
           </div>
           <div className="space-y-1.5 text-[10px]">
             <div className="flex items-center justify-between">
+              <span className="text-[#475569] dark:text-[#9E8264]">MANAGED SERVERS</span>
+              <span className="text-[#15803D] dark:text-[#3FB950] font-semibold tabular-nums">
+                {onlineServersCount}/{fleetServers.length} ONLINE
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
               <span className="text-[#475569] dark:text-[#9E8264]">WI-FI &amp; LAN RADAR</span>
               <span className="text-[#0F172A] dark:text-[#F5E7D6] font-semibold tabular-nums">
                 {radarOverview
                   ? `${radarOverview.wifiNetworks.length} APs · ${radarOverview.lanDevices.length} ARP`
                   : 'SCANNING'}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[#475569] dark:text-[#9E8264]">ACTIVE SOCKETS</span>
-              <span className="text-[#0F172A] dark:text-[#F5E7D6] font-semibold tabular-nums">
-                {radarOverview ? `${radarOverview.activeConnections.length} OPEN` : 'SCANNING'}
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -1652,17 +2196,17 @@ export function TacticalMeshHudView({
           <div className="grid grid-cols-2 gap-1.5 pt-1">
             <button
               type="button"
-              onClick={() => onNavigate('virt')}
+              onClick={() => onNavigate('win-updates')}
               className="px-2 py-1 text-[10px] uppercase border border-[#0284C7] bg-[#E0F2FE] text-[#0369A1] hover:bg-[#BAE6FD] dark:border-[#FF8A00] dark:bg-transparent dark:text-[#FF8A00] dark:hover:bg-[#FF8A00]/15 text-center font-semibold"
             >
-              HYPER-V &amp; VMs [8]
+              DRIVERS &amp; GPU [9]
             </button>
             <button
               type="button"
-              onClick={() => onNavigate('adb')}
+              onClick={() => onNavigate('network-radar')}
               className="px-2 py-1 text-[10px] uppercase border border-[#CBD5E1] bg-[#F8FAFC] text-[#0F172A] hover:border-[#0284C7] dark:border-[#2C1F12] dark:bg-transparent dark:text-[#F5E7D6] dark:hover:border-[#FF8A00] text-center font-semibold"
             >
-              ANDROID ADB [14]
+              SERVER FLEET [13]
             </button>
           </div>
         </section>
@@ -1738,39 +2282,6 @@ export function TacticalMeshHudView({
           </div>
         </section>
       </div>
-
-      {/* OPTIONAL REFERENCE CLIP MODAL */}
-      {showClipModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Money 3D Command Deck Reference Clip"
-          className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-black/80 flex items-center justify-center p-4"
-        >
-          <div className="hud-reticle bg-white dark:bg-[#0B0A09] border border-[#0284C7] dark:border-[#FF8A00] max-w-2xl w-full p-4 space-y-3 shadow-xl">
-            <div className="flex items-center justify-between border-b border-[#E2E8F0] dark:border-[#2C1F12] pb-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-[#0284C7] dark:text-[#FF8A00]">
-                ◆ MONEY 3D COMMAND DECK // REFERENCE HUD TELEMETRY CLIP
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowClipModal(false)}
-                className="p-1 text-[#64748B] hover:text-[#0F172A] dark:text-[#9E8264] dark:hover:text-[#F5E7D6]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <video
-              src="/assets/aistudio/ssstwitter.com_1796838800398_165b742d.mp4"
-              controls
-              autoPlay
-              loop
-              muted
-              className="w-full max-h-[70vh] border border-[#CBD5E1] dark:border-[#2C1F12] bg-black"
-            />
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -260,24 +260,46 @@ export async function getAdbOverview(): Promise<AdbOverview> {
 
 export async function connectWirelessAdbDevice(
   hostPort: string,
-  pairingCode?: string
+  pairingCode?: string,
+  pairHostPort?: string
 ): Promise<{ ok: boolean; executedOnHost: boolean; serial: string; message: string }> {
   const cleanHostPort = hostPort.trim();
   if (!validateAdbHostPort(cleanHostPort)) {
-    throw new Error('Target must be a valid IP/hostname and port (e.g., 192.168.1.42:5555).');
+    throw new Error('Connect target must be a valid IP/hostname and port (e.g., 192.168.1.42:37891).');
   }
 
-  if (pairingCode && pairingCode.trim().length > 0) {
-    const cleanCode = pairingCode.trim();
+  const cleanPairPort = (pairHostPort ?? '').trim();
+  const hasPairingCode = Boolean(pairingCode && pairingCode.trim().length > 0);
+  if (hasPairingCode) {
+    const cleanCode = pairingCode!.trim();
     if (!PAIRING_CODE_REGEX.test(cleanCode)) {
       throw new Error('Wireless ADB pairing code must be a 6-digit number.');
+    }
+    if (cleanPairPort && !validateAdbHostPort(cleanPairPort)) {
+      throw new Error('Pairing target must be a valid IP/hostname and port (e.g., 192.168.1.42:41235).');
     }
   }
 
   const adbBin = resolveAdbToolBinary('adb');
   try {
-    if (pairingCode && pairingCode.trim().length > 0) {
-      await execFileAsync(adbBin, ['pair', cleanHostPort, pairingCode.trim()], adbExecOpts(6000));
+    let pairNote = '';
+    if (hasPairingCode) {
+      const pairTarget = cleanPairPort || cleanHostPort;
+      const pairRes = await execFileAsync(
+        adbBin,
+        ['pair', pairTarget, pairingCode!.trim()],
+        adbExecOpts(8000)
+      );
+      const pairOut = `${pairRes.stdout || ''} ${pairRes.stderr || ''}`.trim();
+      if (/failed|error|invalid/i.test(pairOut)) {
+        return {
+          ok: false,
+          executedOnHost: true,
+          serial: cleanHostPort,
+          message: `Wireless ADB pairing failed on ${pairTarget}: ${pairOut}`,
+        };
+      }
+      pairNote = `Paired ${pairTarget} -> `;
     }
     const res = await execFileAsync(adbBin, ['connect', cleanHostPort], adbExecOpts(6000));
     const out = `${res.stdout || ''} ${res.stderr || ''}`.trim();
@@ -286,7 +308,7 @@ export async function connectWirelessAdbDevice(
       ok: !failed,
       executedOnHost: true,
       serial: cleanHostPort,
-      message: out || `Connected to Wireless ADB device at ${cleanHostPort}.`,
+      message: `${pairNote}${out || `Connected to Wireless ADB device at ${cleanHostPort}.`}`,
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'adb executable unavailable or connection failed.';
@@ -296,6 +318,26 @@ export async function connectWirelessAdbDevice(
       serial: cleanHostPort,
       message: `Wireless ADB connect failed (${msg}). Ensure adb is installed and Wireless Debugging is active on your phone.`,
     };
+  }
+}
+
+export async function discoverAdbMdnsEndpoints(): Promise<{
+  ok: boolean;
+  endpoints: Array<{ name: string; serviceType: string; hostPort: string }>;
+}> {
+  const adbBin = resolveAdbToolBinary('adb');
+  try {
+    const res = await execFileAsync(adbBin, ['mdns', 'services'], adbExecOpts(3500));
+    const endpoints: Array<{ name: string; serviceType: string; hostPort: string }> = [];
+    for (const line of (res.stdout || '').split(/\r?\n/)) {
+      const m = line.trim().match(/^(\S+)\s+(_adb[^\s]+)\s+([^\s]+:\d+)$/);
+      if (m) {
+        endpoints.push({ name: m[1], serviceType: m[2], hostPort: m[3] });
+      }
+    }
+    return { ok: true, endpoints };
+  } catch {
+    return { ok: false, endpoints: [] };
   }
 }
 
@@ -453,6 +495,8 @@ export function buildWindowsAdbInstallerScript(): string {
     '# MoneyDeck — Direct Android SDK Platform-Tools (adb + fastboot) Installer',
     '# Installs directly from Google without requiring winget (works under NSSM SYSTEM service & PowerShell).',
     '$ErrorActionPreference = "Stop"',
+    '$ProgressPreference = "SilentlyContinue"',
+    '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
     '$InstallDir = "C:\\platform-tools"',
     '$AdbExe = Join-Path $InstallDir "adb.exe"',
     '',
@@ -615,6 +659,16 @@ export async function launchAdbScrcpy(serial: string): Promise<{ ok: boolean; me
   if (!validateAdbSerial(serial)) {
     return { ok: false, message: 'Invalid ADB device serial.' };
   }
+  const winUser = (process.env.USERNAME || '').toUpperCase();
+  const isSessionZeroSystem =
+    process.platform === 'win32' && (winUser === 'SYSTEM' || winUser.endsWith('$'));
+  if (isSessionZeroSystem) {
+    return {
+      ok: false,
+      message:
+        'MoneyDeck is running under Windows SYSTEM (Session 0), which cannot open interactive desktop GUI windows like scrcpy. Run scrcpy from your interactive desktop terminal or run MoneyDeck via start-moneydeck.ps1 in your user session.',
+    };
+  }
   const scrcpyBin = resolveAdbToolBinary('scrcpy');
   try {
     const child = spawn(scrcpyBin, ['-s', serial.trim()], {
@@ -680,7 +734,8 @@ export async function listAdbDeviceFiles(
   }
   const adbBin = resolveAdbToolBinary('adb');
   try {
-    const res = await execFileAsync(adbBin, ['-s', serial.trim(), 'shell', 'ls', '-p', cleanPath], adbExecOpts(6000));
+    const quotedShellArg = `ls -p "${cleanPath.replace(/"/g, '\\"')}"`;
+    const res = await execFileAsync(adbBin, ['-s', serial.trim(), 'shell', quotedShellArg], adbExecOpts(6000));
     const entries: AdbDeviceFileEntry[] = (res.stdout || '')
       .split(/\r?\n/)
       .map((l) => l.trim())

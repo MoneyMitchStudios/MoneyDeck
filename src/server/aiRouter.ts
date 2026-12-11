@@ -5,6 +5,10 @@ import type {
   ApiConnectionConfig,
   ApiConnectionTestResult,
   ApiProviderType,
+  PanelAiAuditCommand,
+  PanelAiAuditFinding,
+  PanelAiAuditLens,
+  PanelAiAuditResult,
   ReasoningPreset,
   RiskTier,
 } from '../types/moneydeck.ts';
@@ -179,13 +183,77 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.round(text.length / 4));
 }
 
-function getGeminiThinkingConfig(model: string, preset?: ReasoningPreset) {
+export function estimateAiCostUsd(
+  model: string,
+  estTokens: number,
+  provider?: ApiProviderType
+): number {
+  if (provider === 'ollama') return 0;
+  const m = (model || '').toLowerCase();
+  if (!m || estTokens <= 0) return 0;
+  if (provider === 'openai-compatible' && /\b(?:llama|qwen|mistral|deepseek-r1|phi|gemma|codellama|local)/i.test(m)) {
+    return 0;
+  }
+  // Blended $/1M token estimate (approx 70% input, 30% output)
+  let perMillionUsd = 0.35;
+  if (m.includes('flash-lite')) {
+    perMillionUsd = 0.12;
+  } else if (m.includes('gemini-4-hydrogen') || m.includes('2.5-flash')) {
+    perMillionUsd = 0.25;
+  } else if (m.includes('gemini-omni') || m.includes('nano-banana') || m.includes('lyria')) {
+    perMillionUsd = 1.5;
+  } else if (m.includes('gemini-4-neon') || m.includes('2.5-pro') || m.includes('sonnet')) {
+    perMillionUsd = 4.5;
+  } else if (m.includes('gemini-4-carbon') || m.includes('genie-4') || m.includes('opus')) {
+    perMillionUsd = 14.0;
+  } else if (m.includes('gpt-4o-mini') || m.includes('mini')) {
+    perMillionUsd = 0.3;
+  } else if (m.includes('gpt-4o') || m.includes('gpt-4.1')) {
+    perMillionUsd = 5.0;
+  }
+  return Number(((estTokens / 1_000_000) * perMillionUsd).toFixed(5));
+}
+
+export function getGeminiThinkingConfig(
+  model: string,
+  preset?: ReasoningPreset
+): { thinkingLevel: ThinkingLevel } | { thinkingBudget: number } | undefined {
   if (!preset) return undefined;
-  const supportsThinking =
-    model.startsWith('gemini-4-') ||
-    model.startsWith('gemini-3') ||
-    model.startsWith('gemini-2.5-');
-  if (!supportsThinking) return undefined;
+  // Gemini 2.5 series ONLY supports numeric thinkingBudget (never thinkingLevel)
+  if (model.startsWith('gemini-2.5-')) {
+    const budget =
+      preset === 'fast'
+        ? 0
+        : preset === 'balanced'
+          ? 1024
+          : preset === 'deep'
+            ? 4096
+            : 8192;
+    return { thinkingBudget: budget };
+  }
+
+  // Non-text specialized models (Omni video, Nano Banana image, Lyria music, Genie world) do not take thinkingLevel
+  if (
+    model.includes('omni') ||
+    model.includes('image') ||
+    model.includes('nano-banana') ||
+    model.startsWith('lyria-') ||
+    model.startsWith('genie-')
+  ) {
+    return undefined;
+  }
+
+  // Gemini 3.5 & 4.x text reasoning models use ThinkingLevel (never thinkingBudget)
+  const supportsThinkingLevel = model.startsWith('gemini-4-') || model.startsWith('gemini-3.5-');
+  if (!supportsThinkingLevel) return undefined;
+
+  if (preset === 'max') {
+    const supportsXhigh = model === 'gemini-4-hydrogen' || model === 'gemini-4-neon';
+    return {
+      thinkingLevel: supportsXhigh ? ThinkingLevel.XHIGH : ThinkingLevel.HIGH,
+    };
+  }
+
   const level =
     preset === 'fast'
       ? ThinkingLevel.LOW
@@ -216,7 +284,7 @@ export async function invokeAiConnection(params: {
 
     const ai = buildGeminiClient(apiKey);
     const fallbackModel =
-      targetModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+      targetModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
     const retrySchedule = [
       { candidate: targetModel, delayMs: 800 },
       { candidate: fallbackModel, delayMs: 1200 },
@@ -456,7 +524,7 @@ export async function testApiConnection(
         statusCode,
         message:
           statusCode === 503
-            ? `API key verified, but ${targetModel} is temporarily experiencing high demand (503). Try switching to gemini-3.1-flash-lite or retrying shortly.`
+            ? `API key verified, but ${targetModel} is temporarily experiencing high demand (503). Try switching to gemini-3.5-flash-lite or retrying shortly.`
             : message,
         checkedAt,
       };
@@ -782,4 +850,460 @@ export async function generateAiTaskPlan(params: {
 
   throw lastErr instanceof Error ? lastErr : new Error('Failed to generate task plan.');
 }
+
+const VALID_SEVERITIES = new Set<PanelAiAuditFinding['severity']>([
+  'info',
+  'low',
+  'medium',
+  'high',
+  'critical',
+]);
+const VALID_RISK_LEVELS = new Set<PanelAiAuditResult['riskLevel']>([
+  'low',
+  'medium',
+  'high',
+  'critical',
+]);
+const VALID_COMMAND_RISKS = new Set<RiskTier>([
+  'read-only',
+  'standard',
+  'elevated',
+  'destructive',
+]);
+
+export function parsePanelAiAuditReply(rawJson: string): {
+  score: number;
+  riskLevel: PanelAiAuditResult['riskLevel'];
+  executiveSummary: string;
+  findings: PanelAiAuditFinding[];
+  recommendedCommands: PanelAiAuditCommand[];
+} {
+  const trimmed = (rawJson ?? '').trim();
+  const fence = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const candidate = fence ? fence[1].trim() : trimmed;
+
+  try {
+    const parsed = JSON.parse(candidate) as {
+      score?: number;
+      riskLevel?: string;
+      executiveSummary?: string;
+      findings?: Array<Partial<PanelAiAuditFinding>>;
+      recommendedCommands?: Array<Partial<PanelAiAuditCommand>>;
+    };
+    const scoreRaw = Number(parsed.score);
+    const score = Number.isFinite(scoreRaw)
+      ? Math.max(0, Math.min(100, Math.round(scoreRaw)))
+      : 78;
+    const riskLevel = VALID_RISK_LEVELS.has(parsed.riskLevel as PanelAiAuditResult['riskLevel'])
+      ? (parsed.riskLevel as PanelAiAuditResult['riskLevel'])
+      : score >= 85
+        ? 'low'
+        : score >= 65
+          ? 'medium'
+          : score >= 40
+            ? 'high'
+            : 'critical';
+
+    const findings: PanelAiAuditFinding[] = (Array.isArray(parsed.findings) ? parsed.findings : [])
+      .filter((f) => f && (typeof f.title === 'string' || typeof f.detail === 'string'))
+      .slice(0, 8)
+      .map((f, idx) => ({
+        severity: VALID_SEVERITIES.has(f.severity as PanelAiAuditFinding['severity'])
+          ? (f.severity as PanelAiAuditFinding['severity'])
+          : 'info',
+        title:
+          typeof f.title === 'string' && f.title.trim()
+            ? f.title.trim().slice(0, 120)
+            : `Finding ${idx + 1}`,
+        detail:
+          typeof f.detail === 'string' && f.detail.trim()
+            ? f.detail.trim().slice(0, 500)
+            : 'Inspection observation noted.',
+        recommendation:
+          typeof f.recommendation === 'string' && f.recommendation.trim()
+            ? f.recommendation.trim().slice(0, 320)
+            : 'Review and apply mitigation if needed.',
+        command:
+          typeof f.command === 'string' && f.command.trim()
+            ? f.command.trim().slice(0, 400)
+            : undefined,
+      }));
+
+    const recommendedCommands: PanelAiAuditCommand[] = (
+      Array.isArray(parsed.recommendedCommands) ? parsed.recommendedCommands : []
+    )
+      .filter((c) => c && typeof c.command === 'string' && c.command.trim().length > 0)
+      .slice(0, 5)
+      .map((c, idx) => ({
+        label:
+          typeof c.label === 'string' && c.label.trim()
+            ? c.label.trim().slice(0, 80)
+            : `Action ${idx + 1}`,
+        command: String(c.command).trim().slice(0, 400),
+        riskHint: VALID_COMMAND_RISKS.has(c.riskHint as RiskTier)
+          ? (c.riskHint as RiskTier)
+          : 'read-only',
+      }));
+
+    return {
+      score,
+      riskLevel,
+      executiveSummary:
+        typeof parsed.executiveSummary === 'string' && parsed.executiveSummary.trim()
+          ? parsed.executiveSummary.trim().slice(0, 1200)
+          : 'Panel telemetry and configuration audit completed.',
+      findings,
+      recommendedCommands,
+    };
+  } catch {
+    return {
+      score: 75,
+      riskLevel: 'medium',
+      executiveSummary: trimmed.slice(0, 1200) || 'Audit completed.',
+      findings: [],
+      recommendedCommands: [],
+    };
+  }
+}
+
+export async function generatePanelAiAudit(params: {
+  sectionId: string;
+  sectionLabel: string;
+  lens: PanelAiAuditLens;
+  focusPrompt?: string;
+  contextSnapshot: string;
+  contextSources: string[];
+  primaryConnection: ApiConnectionConfig;
+  primaryModel: string;
+  allConnections: ApiConnectionConfig[];
+  failoverConnectionIds: string[];
+  globalSystemInstructions?: string;
+  reasoningPreset: ReasoningPreset;
+}): Promise<PanelAiAuditResult> {
+  const lensDirective: Record<PanelAiAuditLens, string> = {
+    security:
+      'Audit strictly for security exposures, privilege escalation risks, unencrypted/open endpoints, unpinned secrets, or weak guardrails.',
+    performance:
+      'Audit for resource bottlenecks, thermal/driver latency, scheduler inefficiency, caching opportunities, and throughput improvements.',
+    remediation:
+      'Diagnose root causes of warnings/errors/stale state and provide safe, ordered PowerShell or diagnostic remediation commands.',
+    compliance:
+      'Verify backup coverage, rollback readiness, SHA-256 audit integrity, policy enforcement, and configuration hygiene.',
+  };
+
+  const systemInstruction = [
+    `You are MoneyDeck Principal AI Auditor inspecting panel [${params.sectionId}] "${params.sectionLabel}".`,
+    `Active audit lens: ${params.lens.toUpperCase()} — ${lensDirective[params.lens]}`,
+    params.globalSystemInstructions
+      ? `Operator Global Instructions: ${params.globalSystemInstructions}`
+      : '',
+    'Ground every finding ONLY in the provided live host telemetry and panel state. Do not invent fake issues or raw PCI/USB Hardware IDs.',
+    'Prefer read-only inspection commands unless the user explicitly asked for state modification.',
+    'Return valid JSON matching { score (0..100 integer), riskLevel ("low"|"medium"|"high"|"critical"), executiveSummary, findings: [{ severity, title, detail, recommendation, command? }], recommendedCommands: [{ label, command, riskHint }] }.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const userContent = [
+    `Panel Telemetry & Context (${params.contextSources.join(', ')}):`,
+    params.contextSnapshot,
+    params.focusPrompt?.trim()
+      ? `\nOperator Specific Question / Focus:\n${params.focusPrompt.trim()}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const candidates: Array<{ conn: ApiConnectionConfig; model: string }> = [
+    { conn: params.primaryConnection, model: params.primaryModel },
+  ];
+  const seen = new Set<string>([params.primaryConnection.id]);
+  for (const id of params.failoverConnectionIds) {
+    if (seen.has(id)) continue;
+    const found = params.allConnections.find((c) => c.id === id && c.enabled);
+    if (found) {
+      seen.add(found.id);
+      candidates.push({ conn: found, model: found.defaultModel || found.models[0] || '' });
+    }
+  }
+
+  let lastErr: unknown = null;
+  const startedAt = Date.now();
+
+  for (let i = 0; i < candidates.length; i++) {
+    const { conn, model } = candidates[i];
+    const targetModel = model.trim() || conn.defaultModel || conn.models[0] || 'gemini-4-hydrogen';
+    try {
+      let rawText = '';
+      if (conn.provider === 'gemini') {
+        const envName = conn.envVarName.trim() || 'GEMINI_API_KEY';
+        const apiKey = resolveEnvSecret(envName);
+        if (!apiKey) {
+          throw new Error(
+            `Server environment variable ${envName} is not configured. Check Settings > Secrets.`
+          );
+        }
+        const ai = buildGeminiClient(apiKey);
+        const thinkingConfig = getGeminiThinkingConfig(targetModel, params.reasoningPreset);
+        const response = await ai.models.generateContent({
+          model: targetModel,
+          contents: userContent,
+          config: {
+            systemInstruction,
+            ...(thinkingConfig ? { thinkingConfig } : {}),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                score: { type: Type.INTEGER },
+                riskLevel: { type: Type.STRING },
+                executiveSummary: { type: Type.STRING },
+                findings: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      severity: { type: Type.STRING },
+                      title: { type: Type.STRING },
+                      detail: { type: Type.STRING },
+                      recommendation: { type: Type.STRING },
+                      command: { type: Type.STRING },
+                    },
+                    required: ['severity', 'title', 'detail', 'recommendation'],
+                  },
+                },
+                recommendedCommands: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      label: { type: Type.STRING },
+                      command: { type: Type.STRING },
+                      riskHint: { type: Type.STRING },
+                    },
+                    required: ['label', 'command', 'riskHint'],
+                  },
+                },
+              },
+              required: [
+                'score',
+                'riskLevel',
+                'executiveSummary',
+                'findings',
+                'recommendedCommands',
+              ],
+            },
+          },
+        });
+        rawText = response.text ?? '';
+      } else if (conn.provider === 'anthropic') {
+        const envName = conn.envVarName.trim() || 'ANTHROPIC_API_KEY';
+        const apiKey = resolveEnvSecret(envName);
+        if (!apiKey) throw new Error(`Set ${envName} in your local .env file first.`);
+        const endpoint = `${conn.baseUrl.replace(/\/$/, '')}/messages`;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: targetModel,
+            max_tokens: 1800,
+            system: `${systemInstruction}\nReturn ONLY raw valid JSON without markdown fences.`,
+            messages: [{ role: 'user', content: userContent }],
+          }),
+          signal: AbortSignal.timeout(35_000),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          content?: Array<{ type?: string; text?: string }>;
+          error?: { message?: string };
+        };
+        if (!res.ok) throw new Error(data?.error?.message || `${conn.name} returned HTTP ${res.status}.`);
+        rawText = data.content?.find((p) => p.type === 'text')?.text ?? data.content?.[0]?.text ?? '';
+      } else {
+        // Direct structured JSON mode for Ollama (/v1/chat/completions or native) and OpenAI-compatible endpoints
+        const urlErr = validateConnectionUrl(conn.baseUrl, conn.provider);
+        if (urlErr) throw new Error(urlErr);
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (conn.envVarName.trim()) {
+          const apiKey = resolveEnvSecret(conn.envVarName);
+          if (!apiKey) throw new Error(`Set ${conn.envVarName} in your local .env file first.`);
+          headers.Authorization = `Bearer ${apiKey}`;
+        }
+        const endpoint = `${conn.baseUrl.replace(/\/$/, '')}/chat/completions`;
+        const payload: Record<string, unknown> = {
+          model: targetModel,
+          messages: [
+            { role: 'system', content: `${systemInstruction}\nReturn ONLY raw valid JSON.` },
+            { role: 'user', content: userContent },
+          ],
+          temperature: 0.2,
+          response_format: { type: 'json_object' },
+        };
+        if (conn.provider === 'ollama') {
+          payload.format = 'json';
+        }
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(35_000),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          choices?: Array<{ message?: { content?: string } }>;
+          error?: { message?: string };
+        };
+        if (!res.ok) throw new Error(data?.error?.message || `${conn.name} returned HTTP ${res.status}.`);
+        rawText = data.choices?.[0]?.message?.content ?? '';
+      }
+
+      const parsed = parsePanelAiAuditReply(rawText);
+      const latencyMs = Date.now() - startedAt;
+      return {
+        sectionId: params.sectionId,
+        sectionLabel: params.sectionLabel,
+        lens: params.lens,
+        reasoningPreset: params.reasoningPreset,
+        score: parsed.score,
+        riskLevel: parsed.riskLevel,
+        executiveSummary: parsed.executiveSummary,
+        findings: parsed.findings,
+        recommendedCommands: parsed.recommendedCommands,
+        contextSources: params.contextSources,
+        connectionName: conn.name,
+        modelUsed: targetModel,
+        failoverTriggered: i > 0,
+        latencyMs,
+        estTokens: estimateTokens(systemInstruction + userContent + rawText),
+        generatedAt: new Date().toISOString(),
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('Panel AI audit failed across all enabled connections.');
+}
+
+export interface AgentFunctionCallDecision {
+  toolName: 'run_readonly_powershell' | 'search_workspace_rag' | 'read_workspace_file' | 'propose_mutating_command';
+  args: Record<string, string>;
+  rationale: string;
+}
+
+/**
+ * Uses Gemini native Function Calling (tool declarations) to pick the next diagnostic
+ * or remediation tool for an autonomous agent goal. Returns null if the active connection
+ * is non-Gemini or unconfigured so callers can fall back cleanly.
+ */
+export async function planAutonomousToolsWithGemini(params: {
+  connection: ApiConnectionConfig;
+  model: string;
+  agentPrompt: string;
+  goal: string;
+  availableTools?: string[];
+}): Promise<AgentFunctionCallDecision[] | null> {
+  if (params.connection.provider !== 'gemini') return null;
+  const envName = params.connection.envVarName.trim() || 'GEMINI_API_KEY';
+  const apiKey = resolveEnvSecret(envName);
+  if (!apiKey) return null;
+
+  const targetModel = params.model.trim() || params.connection.defaultModel || 'gemini-4-hydrogen';
+  const ai = buildGeminiClient(apiKey);
+
+  try {
+    const response = await ai.models.generateContent({
+      model: targetModel,
+      contents: `Autonomous Agent Goal:\n${params.goal}\n\nSelect 1 to 3 read-only inspection tool calls to investigate this goal before synthesizing the final answer.`,
+      config: {
+        systemInstruction: `${params.agentPrompt}\nCall read-only inspection tools first. Never execute destructive commands directly; use propose_mutating_command if state changes are needed.`,
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'run_readonly_powershell',
+                description: 'Execute a safe read-only PowerShell or host inspection command (e.g. Get-Process, Get-Volume, git status, Get-Service).',
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: {
+                    command: { type: Type.STRING, description: 'Single read-only inspection command.' },
+                    rationale: { type: Type.STRING, description: 'Short explanation of why this command helps.' },
+                  },
+                  required: ['command', 'rationale'],
+                },
+              },
+              {
+                name: 'search_workspace_rag',
+                description: 'Search indexed project documentation and source files in the active workspace.',
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: {
+                    query: { type: Type.STRING, description: 'Search terms to look up in workspace RAG.' },
+                    rationale: { type: Type.STRING, description: 'Why these docs/code files are relevant.' },
+                  },
+                  required: ['query', 'rationale'],
+                },
+              },
+              {
+                name: 'read_workspace_file',
+                description: 'Read a specific file inside the confined workspace root.',
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: {
+                    relativePath: { type: Type.STRING, description: 'Relative path inside workspace (e.g. package.json).' },
+                    rationale: { type: Type.STRING, description: 'Why this file should be inspected.' },
+                  },
+                  required: ['relativePath', 'rationale'],
+                },
+              },
+              {
+                name: 'propose_mutating_command',
+                description: 'Propose a state-changing or elevated PowerShell command for human operator approval (never auto-executed).',
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: {
+                    command: { type: Type.STRING, description: 'The proposed PowerShell remediation command.' },
+                    rationale: { type: Type.STRING, description: 'Safety rationale and expected impact.' },
+                  },
+                  required: ['command', 'rationale'],
+                },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const calls = response.functionCalls ?? [];
+    if (calls.length === 0) return null;
+
+    const validTools = new Set([
+      'run_readonly_powershell',
+      'search_workspace_rag',
+      'read_workspace_file',
+      'propose_mutating_command',
+    ]);
+    const decisions: AgentFunctionCallDecision[] = [];
+    for (const c of calls.slice(0, 4)) {
+      if (!c.name || !validTools.has(c.name)) continue;
+      const rawArgs = (c.args ?? {}) as Record<string, unknown>;
+      const args: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawArgs)) {
+        if (typeof v === 'string') args[k] = v;
+      }
+      decisions.push({
+        toolName: c.name as AgentFunctionCallDecision['toolName'],
+        args,
+        rationale: args.rationale || `Invoke ${c.name}`,
+      });
+    }
+    return decisions.length > 0 ? decisions : null;
+  } catch {
+    return null;
+  }
+}
+
+
 

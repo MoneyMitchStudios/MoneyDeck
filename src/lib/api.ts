@@ -83,6 +83,13 @@ import type {
   GamingOptimizerOverview,
   GamingProfileMode,
   PcHardeningPosture,
+  ManagedServerOs,
+  ManagedServerSummary,
+  ServerAgentTask,
+  ServerInstallerBundleInfo,
+  PanelAiAuditLens,
+  PanelAiAuditResult,
+  ReasoningPreset,
 } from '../types/moneydeck';
 
 export class ApiError extends Error {
@@ -160,10 +167,17 @@ async function requestJson<T>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const message =
+    let message =
       typeof (data as { error?: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Request failed with status ${res.status}`;
+    if (
+      res.status === 404 &&
+      message === 'Request failed with status 404' &&
+      (url.startsWith('/api/win-suite/') || url.startsWith('/api/fleet/') || url.startsWith('/api/ai/'))
+    ) {
+      message = `Endpoint ${url} returned 404 (restart MoneyDeck service if recently updated).`;
+    }
     throw new ApiError(message, res.status, data);
   }
   return data as T;
@@ -1259,14 +1273,27 @@ export const api = {
     return requestJson<AdbOverview>('/api/adb/overview', token);
   },
 
-  connectWirelessAdb(token: string, hostPort: string, pairingCode?: string) {
+  connectWirelessAdb(
+    token: string,
+    hostPort: string,
+    pairingCode?: string,
+    pairHostPort?: string
+  ) {
     return requestJson<{
       result: { ok: boolean; executedOnHost: boolean; serial: string; message: string };
       overview: AdbOverview;
     }>('/api/adb/connect', token, {
       method: 'POST',
-      body: JSON.stringify({ hostPort, pairingCode }),
+      body: JSON.stringify({ hostPort, pairingCode, pairHostPort }),
     });
+  },
+
+  discoverAdbMdns(token: string) {
+    return requestJson<{
+      ok: boolean;
+      endpoints: Array<{ name: string; serviceType: string; hostPort: string }>;
+      message: string;
+    }>('/api/adb/mdns', token);
   },
 
   disconnectWirelessAdb(token: string, serial: string) {
@@ -1494,6 +1521,19 @@ export const api = {
       token,
       { method: 'POST' }
     );
+  },
+
+  callMcpTool(token: string, id: string, toolName: string, args: Record<string, unknown> = {}) {
+    return requestJson<{
+      ok: boolean;
+      toolName: string;
+      output: string;
+      durationMs: number;
+      error?: string;
+    }>(`/api/mcp/${encodeURIComponent(id)}/call`, token, {
+      method: 'POST',
+      body: JSON.stringify({ toolName, arguments: args }),
+    });
   },
 
   async streamPipeline(
@@ -1975,7 +2015,11 @@ export const api = {
     );
   },
 
-  upgradeWinGetPackage(token: string, packageId: string) {
+  upgradeWinGetPackage(
+    token: string,
+    packageId: string,
+    source: 'winget' | 'choco' | 'scoop' = 'winget'
+  ) {
     return requestJson<{
       ok: boolean;
       executedOnHost: boolean;
@@ -1983,7 +2027,20 @@ export const api = {
       output: string;
     }>('/api/win-suite/updates/upgrade', token, {
       method: 'POST',
-      body: JSON.stringify({ packageId }),
+      body: JSON.stringify({ packageId, source }),
+    });
+  },
+
+  backupWinSuiteDrivers(token: string) {
+    return requestJson<{
+      ok: boolean;
+      executedOnHost: boolean;
+      backupDir: string;
+      exportedCount: number;
+      message: string;
+      script: string;
+    }>('/api/win-suite/drivers/backup', token, {
+      method: 'POST',
     });
   },
 
@@ -2143,4 +2200,117 @@ export const api = {
       }
     );
   },
+
+  async downloadRegistryBackupScript(token: string, snapshotId: string): Promise<Blob> {
+    const res = await fetch(
+      `/api/win-suite/registry/backups/${encodeURIComponent(snapshotId)}/download`,
+      {
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token),
+      }
+    );
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({})) as { error?: string };
+      throw new ApiError(
+        errBody.error || 'Failed to download registry rollback script.',
+        res.status
+      );
+    }
+    return res.blob();
+  },
+
+  // Unified Advanced AI Audit across all panels
+  runPanelAiAudit(
+    token: string,
+    payload: {
+      sectionId: string;
+      sectionLabel: string;
+      lens: PanelAiAuditLens;
+      reasoningPreset?: ReasoningPreset;
+      connectionId?: string;
+      model?: string;
+      focusPrompt?: string;
+    }
+  ) {
+    return requestJson<PanelAiAuditResult>('/api/ai/panel-audit', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Network Server Fleet Management & Installable Client Agent
+  getFleetServers(token: string) {
+    return requestJson<{ servers: ManagedServerSummary[]; suggestedControllerUrl: string }>(
+      '/api/fleet/servers',
+      token
+    );
+  },
+
+  createFleetServer(
+    token: string,
+    payload: { name: string; host: string; os?: ManagedServerOs; role?: string; tags?: string[] }
+  ) {
+    return requestJson<{ summary: ManagedServerSummary }>('/api/fleet/servers', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFleetServer(token: string, serverId: string) {
+    return requestJson<{ ok: boolean }>(`/api/fleet/servers/${encodeURIComponent(serverId)}`, token, {
+      method: 'DELETE',
+    });
+  },
+
+  rotateFleetServerToken(token: string, serverId: string) {
+    return requestJson<{ summary: ManagedServerSummary }>(
+      `/api/fleet/servers/${encodeURIComponent(serverId)}/rotate-token`,
+      token,
+      { method: 'POST' }
+    );
+  },
+
+  getFleetServerInstaller(token: string, serverId: string, controllerUrl?: string) {
+    const qs = controllerUrl ? `?controllerUrl=${encodeURIComponent(controllerUrl)}` : '';
+    return requestJson<ServerInstallerBundleInfo>(
+      `/api/fleet/servers/${encodeURIComponent(serverId)}/installer${qs}`,
+      token
+    );
+  },
+
+  async downloadFleetServerZip(
+    token: string,
+    serverId: string,
+    controllerUrl?: string
+  ): Promise<Blob> {
+    const params = new URLSearchParams({ format: 'zip' });
+    if (controllerUrl) params.set('controllerUrl', controllerUrl);
+    const res = await fetch(
+      `/api/fleet/servers/${encodeURIComponent(serverId)}/installer?${params.toString()}`,
+      {
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(token),
+      }
+    );
+    if (!res.ok) {
+      throw new ApiError('Failed to download client agent ZIP bundle.', res.status);
+    }
+    return res.blob();
+  },
+
+  queueFleetServerTask(
+    token: string,
+    serverId: string,
+    payload: { command: string; label?: string }
+  ) {
+    return requestJson<{ task: ServerAgentTask; summary: ManagedServerSummary }>(
+      `/api/fleet/servers/${encodeURIComponent(serverId)}/tasks`,
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
 };
+

@@ -36,6 +36,7 @@ import { TelemetryProvider } from './lib/TelemetryContext';
 import { GlobalTransferDock, TransferProgressProvider } from './lib/TransferProgressContext';
 import { useToast } from './lib/ToastContext';
 import { VaultGate } from './components/VaultGate';
+import { MoneyDeckLogo } from './components/MoneyDeckLogo';
 import { TacticalMeshHudView } from './components/TacticalMeshHudView';
 import { FeldmanSubdeckBanner } from './components/FeldmanSubdeckBanner';
 import { WorkbenchView } from './components/WorkbenchView';
@@ -93,7 +94,6 @@ type NavSection =
   | 'adb'
   | 'network-radar'
   | 'security'
-  | 'policies'
   | 'audit';
 
 const INITIAL_SETTINGS: DeckSettings = {
@@ -213,14 +213,14 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
         id: 'win-updates',
         index: '9',
         label: 'Drivers & Updates',
-        breadcrumb: 'WinGet, winget.run v2, Windows Update COM & PnP Drivers',
+        breadcrumb: 'NVIDIA, AMD, Intel DSA, MS Catalog, WinGet, Choco & Scoop',
         icon: HardDriveDownload,
       },
       {
         id: 'win-tweaker',
         index: '10',
         label: 'Windows 10/11 Tweaker',
-        breadcrumb: 'Privacy, Debloat, Explorer & Performance with Auto .reg Backups',
+        breadcrumb: '26 Reversible Tweaks & Auto .reg Backups',
         icon: Sliders,
       },
       {
@@ -234,7 +234,7 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
         id: 'win-gaming',
         index: '12',
         label: 'Gaming Optimizer',
-        breadcrumb: 'Competitive FPS vs. Visuals, HAGS, MPO, NVIDIA & AMD Tuning',
+        breadcrumb: 'FPS vs. Visuals, HAGS, MPO & GPU Tuning',
         icon: Gamepad2,
       },
     ],
@@ -245,8 +245,8 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
       {
         id: 'network-radar',
         index: '13',
-        label: 'Wi-Fi & LAN Radar',
-        breadcrumb: 'Wi-Fi Spectrum Sweep, LAN ARP & Sockets',
+        label: 'Wi-Fi, LAN & Servers',
+        breadcrumb: 'Wi-Fi Spectrum, LAN Radar & Server Fleet',
         icon: Radio,
       },
       {
@@ -265,14 +265,14 @@ const NAV_GROUPS: Array<{ title: string; items: NavItemDef[] }> = [
         id: 'security',
         index: '15',
         label: 'Zero-Trust & Policies',
-        breadcrumb: '2FA, DLP, PC Hardening, RDP Manager, Command Guardrails & Audit Ledger',
+        breadcrumb: '2FA, DLP, Hardening, Guardrails & Audit Ledger',
         icon: Shield,
       },
       {
         id: 'audit',
         index: '16',
         label: 'Host Settings & IIS',
-        breadcrumb: 'AI Failover, Alerts, Backups & Clean IIS Install ZIP',
+        breadcrumb: 'AI Failover, Alerts & IIS Deployment ZIP',
         icon: Settings,
       },
     ],
@@ -703,9 +703,7 @@ export default function App() {
         >
           {!sidebarCollapsed && (
             <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-6 h-6 shrink-0 flex items-center justify-center bg-[#E0F2FE] dark:bg-[#FF8A00]/15 border border-[#0284C7] dark:border-[#FF8A00] text-[#0284C7] dark:text-[#FF8A00] font-display font-bold text-xs">
-                M
-              </span>
+              <MoneyDeckLogo className="w-7 h-7 shrink-0" />
               <div className="min-w-0">
                 <span className="block font-display text-xs font-bold tracking-wider uppercase whitespace-nowrap text-[#0F172A] dark:text-[#E6EDF3]">
                   MONEYDECK // 3D
@@ -721,7 +719,7 @@ export default function App() {
             type="button"
             onClick={() => setSidebarCollapsed((c) => !c)}
             aria-label={sidebarCollapsed ? 'Expand sidebar menu' : 'Collapse sidebar menu'}
-            title={sidebarCollapsed ? 'Rozwiń menu boczne (Expand)' : 'Zwiń menu boczne (Collapse)'}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             className="p-1.5 tui-pane border border-[#CBD5E1] dark:border-[#263038] text-[#475569] dark:text-[#8B98A5] hover:border-[#0284C7] dark:hover:border-[#FF8A00] hover:bg-[#F0F9FF] dark:hover:bg-[#161D24] hover:text-[#0369A1] dark:hover:text-[#F5E7D6] transition-colors shrink-0"
           >
             {sidebarCollapsed ? (
@@ -842,7 +840,10 @@ export default function App() {
           />
           <div className="relative z-10 w-64 max-w-[82vw] bg-white dark:bg-[#101418] h-full flex flex-col border-r border-[#CBD2D9] dark:border-[#263038]">
             <div className="h-14 px-4 flex items-center justify-between border-b border-[#CBD2D9] dark:border-[#263038]">
-              <span className="font-display text-sm font-bold">MONEYDECK // 3D</span>
+              <div className="flex items-center gap-2">
+                <MoneyDeckLogo className="w-6 h-6 shrink-0" />
+                <span className="font-display text-sm font-bold">MONEYDECK // 3D</span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -915,9 +916,7 @@ export default function App() {
               >
                 <Menu className="w-4 h-4" />
               </button>
-              <div className="hidden sm:flex w-8 h-8 shrink-0 items-center justify-center border border-[#0284C7] dark:border-[#FF8A00] bg-[#E0F2FE] dark:bg-[#FF8A00]/15 text-[#0284C7] dark:text-[#FF8A00] font-display font-bold text-sm">
-                ◈
-              </div>
+              <MoneyDeckLogo className="hidden sm:block w-8 h-8 shrink-0" />
               <div className="min-w-0">
                 <div className="flex items-center gap-2 text-xs min-w-0">
                   <span className="font-display font-bold tracking-wider uppercase text-[#0F172A] dark:text-[#E6EDF3] shrink-0">
@@ -972,10 +971,10 @@ export default function App() {
               </div>
               <div>
                 <span className="block font-display text-sm font-bold text-[#0284C7] dark:text-[#3FB950]">
-                  $0.00
+                  ${(aiUsage?.estimatedCostUsd ?? 0).toFixed(aiUsage?.estimatedCostUsd && aiUsage.estimatedCostUsd > 0 ? 4 : 2)}
                 </span>
                 <span className="block text-[9px] tracking-widest uppercase text-[#64748B] dark:text-[#8B98A5]">
-                  LOCAL COST
+                  {(aiUsage?.estimatedCostUsd ?? 0) > 0 ? 'EST AI COST' : 'LOCAL AI COST'}
                 </span>
               </div>
             </div>
@@ -1105,6 +1104,12 @@ export default function App() {
                   connections={connections}
                   aiUsage={aiUsage}
                   commandHistory={consoleHistory}
+                  defaultReasoningPreset={settings.ai.reasoningPreset}
+                  onSendCommandToWorkbench={(command, label) => {
+                    setPendingCommandDraft({ command, label });
+                    setActiveNav('workbench');
+                  }}
+                  onAuditUpdated={refreshAudit}
                   onOpen3dHud={() => setActiveNav('mesh-hud')}
                 />
               )}
@@ -1122,9 +1127,10 @@ export default function App() {
                   aiUsage={aiUsage}
                   auditEntries={auditEntries}
                   executionMode={executionMode}
-                  onNavigate={(section) =>
-                    setActiveNav((section === 'policies' ? 'security' : section) as NavSection)
-                  }
+                  connections={connections}
+                  reasoningPreset={settings.ai.reasoningPreset}
+                  onAuditUpdated={refreshAudit}
+                  onNavigate={(section) => setActiveNav(section as NavSection)}
                   onLaunchAgentInWorkbench={handleLaunchAgent}
                   onSendCommandToWorkbench={(command, label) => {
                     setPendingCommandDraft({ command, label });
@@ -1257,7 +1263,17 @@ export default function App() {
               )}
 
               {activeNav === 'resources' && (
-                <ResourcesView token={token} alerts={settings.alerts} />
+                <ResourcesView
+                  token={token}
+                  alerts={settings.alerts}
+                  connections={connections}
+                  reasoningPreset={settings.ai.reasoningPreset}
+                  onSendCommandToWorkbench={(command, label) => {
+                    setPendingCommandDraft({ command, label });
+                    setActiveNav('workbench');
+                  }}
+                  onAuditUpdated={refreshAudit}
+                />
               )}
 
               {activeNav === 'ops' && (
@@ -1317,10 +1333,10 @@ export default function App() {
                 />
               )}
 
-              {(activeNav === 'security' || activeNav === 'policies') && (
+              {activeNav === 'security' && (
                 <SecurityCenterView
                   token={token}
-                  initialTab={activeNav === 'security' ? 'zero-trust' : 'app-access'}
+                  initialTab="zero-trust"
                   executionMode={executionMode}
                   apps={apps}
                   settings={settings}
